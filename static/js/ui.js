@@ -13,7 +13,7 @@
         const isAbsolute = lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('data:') || lower.startsWith('/');
         if (isAbsolute) return;
         const name = src.split('/').pop();
-        img.setAttribute('src', `/read/${bookId}/images/${encodeURIComponent(name)}${q}`);
+        img.setAttribute('src', `/read/${encodeURIComponent(bookId)}/images/${encodeURIComponent(name)}${q}`);
       });
     } catch {}
   }
@@ -24,6 +24,7 @@
     const selectors = (selectorsCsv || '').split(',').map(s => s.trim()).filter(Boolean);
     const matchesParagraph = (el) => selectors.some(sel => el.matches && el.matches(sel));
     contentArea.addEventListener('click', function(e) {
+      if (e.target.closest('a[href]')) return;
       let target = e.target;
       while (target && target !== contentArea) {
         if (matchesParagraph(target)) {
@@ -146,22 +147,20 @@
 
   async function startHere() {
     const idx = (window.selectedParagraphIndex ?? -1);
-    if (idx < 0) return;
+    if (!window.ttsParagraphs?.[idx]) return;
     try {
       const panel = document.getElementById('tts-panel');
       if (panel && !panel.classList.contains('visible')) panel.classList.add('visible');
     } catch {}
     try { if (typeof window.hideParagraphToolbar === 'function') window.hideParagraphToolbar(); } catch {}
-    try { if (typeof window.ttsStop === 'function') await window.ttsStop(); } catch {}
     try { if (typeof window.ttsPlay === 'function') await window.ttsPlay(true, idx); } catch {}
   }
 
-  function saveProgressHere() {
+  async function saveProgressHere() {
     const idx = (window.selectedParagraphIndex ?? -1);
-    if (idx < 0) return;
-    try { if (typeof window.saveProgressToServer === 'function') window.saveProgressToServer(window.CHAPTER_INDEX, idx); } catch {}
-    try { window.ttsCurrentIndex = idx; } catch {}
-    try { selectVisuals(idx, 'smooth'); } catch {}
+    if (!window.ttsParagraphs?.[idx]) return;
+    if (!await window.saveProgressToServer(window.Reader.chapterIndex, idx, true)) return;
+    if (window.selectedParagraphIndex !== idx || document.getElementById('paragraph-toolbar')?.style.display === 'none') return;
     try { if (typeof window.updateTTSStatus === 'function') window.updateTTSStatus('进度已保存到第 ' + (idx + 1) + ' 段'); } catch {}
     try { alert('✅ 进度已保存到第 ' + (idx + 1) + ' 段'); } catch {}
   }

@@ -12,6 +12,9 @@ wheels/
 # Custom
 *_data/
 *.epub
+/books_index.json.lock
+/config.json.lock
+.reader3-import.lock
 
 # Local planning notes
 .trae/documents/

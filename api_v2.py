@@ -22,7 +22,7 @@ POST:
 ```json
 {
     "text": "",                   # str.(required) text to be synthesized
-    "text_lang: "",               # str.(required) language of the text to be synthesized
+    "text_lang": "",              # str.(required) language of the text to be synthesized
     "ref_audio_path": "",         # str.(required) reference audio path
     "aux_ref_audio_paths": [],    # list.(optional) auxiliary reference audio paths for multi-speaker tone fusion
     "prompt_text": "",            # str.(optional) prompt text for the reference audio
@@ -30,7 +30,7 @@ POST:
     "top_k": 5,                   # int. top k sampling
     "top_p": 1,                   # float. top p sampling
     "temperature": 1,             # float. temperature for sampling
-    "text_split_method": "cut0",  # str. text split method, see text_segmentation_method.py for details.
+    "text_split_method": "cut5",  # str. default cut5 for POST, cut0 for GET.
     "batch_size": 1,              # int. batch size for inference
     "batch_threshold": 0.75,      # float. threshold for batch splitting.
     "split_bucket": True,         # bool. whether to split the batch into multiple buckets.
@@ -45,7 +45,8 @@ POST:
 ```
 
 RESP:
-成功: 直接返回 wav 音频流， http code 200
+GET 使用重复的 aux_ref_audio_paths 参数传递多个辅助参考音频路径。
+成功: 按 media_type 返回音频，默认 wav，X-Audio-Sample-Rate 标明采样率，http code 200
 失败: 返回包含错误信息的 json, http code 400
 
 ### 命令控制
@@ -101,7 +102,7 @@ RESP:
 import os
 import sys
 import traceback
-from typing import Generator
+from typing import List
 
 now_dir = os.getcwd()
 sys.path.append(now_dir)
@@ -113,7 +114,8 @@ import wave
 import signal
 import numpy as np
 import soundfile as sf
-from fastapi import FastAPI, Response
+from fastapi import Body, FastAPI, Query, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse, JSONResponse
 import uvicorn
 from io import BytesIO
@@ -215,7 +217,9 @@ def pack_aac(io_buffer: BytesIO, data: np.ndarray, rate: int):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    out, _ = process.communicate(input=data.tobytes())
+    out, error = process.communicate(input=data.tobytes())
+    if process.returncode:
+        raise RuntimeError("AAC encoding failed: " + error.decode(errors="replace")[-500:])
     io_buffer.write(out)
     return io_buffer
 
@@ -297,6 +301,59 @@ def check_params(req: dict):
     return None
 
 
+def _audio_frames(source):
+    pending = None
+    for rate, samples in source:
+        if not len(samples):
+            continue
+        if pending is not None:
+            yield pending
+            pending = None
+        # 部分版本在抛出推理错误前先返回一秒 16 kHz 静音。仅对该帧多读一步，
+        # 让异常先传出。后续有语音或推理正常结束时保留原来的静音。
+        if rate == 16000 and samples.nbytes == 32000 and samples.tobytes() == bytes(32000):
+            pending = (rate, samples)
+        else:
+            yield rate, samples
+    if pending is not None:
+        yield pending
+
+
+def _encoded_audio(req, media_type):
+    source = tts_pipeline.run(req)
+    try:
+        for rate, samples in _audio_frames(source):
+            packet = pack_audio(BytesIO(), samples, rate, media_type).getvalue()
+            if not packet:
+                raise ValueError("Audio encoding produced no data")
+            yield rate, packet
+    finally:
+        close = getattr(source, "close", None)
+        if close is not None:
+            close()
+
+
+class _AudioStream(StreamingResponse):
+    def __init__(self, frames, first, sample_rate, **kwargs):
+        self.frames = frames
+
+        def body():
+            yield first
+            for rate, packet in frames:
+                if rate != sample_rate:
+                    raise ValueError("Audio sample rate changed during streaming")
+                yield packet
+
+        super().__init__(body(), **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # 客户端可能在发送首段时断开，此时迭代器仍暂停在 yield。
+            self.frames.close()
+
+
 async def tts_handle(req: dict):
     """
     Text to speech handler.
@@ -305,7 +362,7 @@ async def tts_handle(req: dict):
         req (dict):
             {
                 "text": "",                   # str.(required) text to be synthesized
-                "text_lang: "",               # str.(required) language of the text to be synthesized
+                "text_lang": "",              # str.(required) language of the text to be synthesized
                 "ref_audio_path": "",         # str.(required) reference audio path
                 "aux_ref_audio_paths": [],    # list.(optional) auxiliary reference audio paths for multi-speaker synthesis
                 "prompt_text": "",            # str.(optional) prompt text for the reference audio
@@ -316,7 +373,7 @@ async def tts_handle(req: dict):
                 "text_split_method": "cut5",  # str. text split method, see text_segmentation_method.py for details.
                 "batch_size": 1,              # int. batch size for inference
                 "batch_threshold": 0.75,      # float. threshold for batch splitting.
-                "split_bucket: True,          # bool. whether to split the batch into multiple buckets.
+                "split_bucket": True,         # bool. whether to split the batch into multiple buckets.
                 "speed_factor":1.0,           # float. control the speed of the synthesized audio.
                 "fragment_interval":0.3,      # float. to control the interval of the audio fragment.
                 "seed": -1,                   # int. random seed for reproducibility.
@@ -339,38 +396,32 @@ async def tts_handle(req: dict):
     if check_res is not None:
         return check_res
 
+    req["text_lang"] = req["text_lang"].lower()
+    req["prompt_lang"] = req["prompt_lang"].lower()
     if streaming_mode or return_fragment:
         req["return_fragment"] = True
 
+    stream_wav = streaming_mode and media_type == "wav"
+    frames = _encoded_audio(req, "raw" if stream_wav else media_type)
     try:
-        tts_generator = tts_pipeline.run(req)
-
+        # 在提交 200 响应头前完成首次推理和编码。后续段仍按需生成。
+        first = await run_in_threadpool(next, frames, None)
+        if first is None:
+            raise ValueError("Inference produced no audio")
+        rate, packet = first
+        headers = {"X-Audio-Sample-Rate": str(rate)}
         if streaming_mode:
-
-            def streaming_generator(tts_generator: Generator, media_type: str):
-                if_frist_chunk = True
-                for sr, chunk in tts_generator:
-                    if if_frist_chunk and media_type == "wav":
-                        yield wave_header_chunk(sample_rate=sr)
-                        media_type = "raw"
-                        if_frist_chunk = False
-                    yield pack_audio(BytesIO(), chunk, sr, media_type).getvalue()
-
-            # _media_type = f"audio/{media_type}" if not (streaming_mode and media_type in ["wav", "raw"]) else f"audio/x-{media_type}"
-            return StreamingResponse(
-                streaming_generator(
-                    tts_generator,
-                    media_type,
-                ),
-                media_type=f"audio/{media_type}",
-            )
-
-        else:
-            sr, audio_data = next(tts_generator)
-            audio_data = pack_audio(BytesIO(), audio_data, sr, media_type).getvalue()
-            return Response(audio_data, media_type=f"audio/{media_type}")
+            if stream_wav:
+                packet = wave_header_chunk(sample_rate=rate) + packet
+            response = _AudioStream(frames, packet, rate, headers=headers, media_type=f"audio/{media_type}")
+            frames = None  # 后续由响应负责关闭
+            return response
+        return Response(packet, headers=headers, media_type=f"audio/{media_type}")
     except Exception as e:
         return JSONResponse(status_code=400, content={"message": "tts failed", "Exception": str(e)})
+    finally:
+        if frames is not None:
+            frames.close()
 
 
 @APP.get("/control")
@@ -385,7 +436,7 @@ async def tts_get_endpoint(
     text: str = None,
     text_lang: str = None,
     ref_audio_path: str = None,
-    aux_ref_audio_paths: list = None,
+    aux_ref_audio_paths: List[str] = Query(None),
     prompt_lang: str = None,
     prompt_text: str = "",
     top_k: int = 5,
@@ -404,14 +455,18 @@ async def tts_get_endpoint(
     repetition_penalty: float = 1.35,
     sample_steps: int = 32,
     super_sampling: bool = False,
+    legacy_aux_ref_audio_paths: list = Body(None),
 ):
+    # 旧版 FastAPI 路由将未标注 Query 的列表解释为 GET 的整个 JSON 请求体。
+    if aux_ref_audio_paths is None:
+        aux_ref_audio_paths = legacy_aux_ref_audio_paths
     req = {
         "text": text,
-        "text_lang": text_lang.lower(),
+        "text_lang": text_lang,
         "ref_audio_path": ref_audio_path,
         "aux_ref_audio_paths": aux_ref_audio_paths,
         "prompt_text": prompt_text,
-        "prompt_lang": prompt_lang.lower(),
+        "prompt_lang": prompt_lang,
         "top_k": top_k,
         "top_p": top_p,
         "temperature": temperature,
@@ -434,7 +489,7 @@ async def tts_get_endpoint(
 
 @APP.post("/tts")
 async def tts_post_endpoint(request: TTS_Request):
-    req = request.dict()
+    req = request.model_dump() if hasattr(request, "model_dump") else request.dict()
     return await tts_handle(req)
 
 

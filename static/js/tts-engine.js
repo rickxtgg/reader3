@@ -3,40 +3,27 @@
   let preloadWorker = null;
   const pending = new Map(); // index -> {resolve, reject}
   const preloadCache = new Map(); // id -> Blob
-  const preloadTextMap = new Map();
   const preloadCacheByTextKey = new Map();
   let idbPromise = null;
+  let preloadRevision = 0;
 
-  function getEngineName() {
-    try { return document.getElementById('tts-engine')?.value || 'edge'; } catch { return 'edge'; }
+  function currentParams() {
+    return window.getTTSParams();
   }
 
-  async function sha256Hex(str) {
-    try {
-      const buf = new TextEncoder().encode(str || '');
-      const hash = await crypto.subtle.digest('SHA-256', buf);
-      const view = new Uint8Array(hash);
-      let hex = '';
-      for (let i = 0; i < view.length; i++) hex += ('0' + view[i].toString(16)).slice(-2);
-      return hex;
-    } catch {
-      return djb2Hex(str || '');
+  async function audioCacheKey(text, params = currentParams()) {
+    const data = JSON.stringify([window.BOOK_ID || '', window.BOOK_DIR || '', text, params]);
+    const bytes = new TextEncoder().encode(data);
+    if (!window.crypto?.subtle) {
+      // 普通 HTTP 环境用 FNV-1a 64 位摘要，长段落也生成定长查询键。
+      let hash = 0xcbf29ce484222325n;
+      for (const byte of bytes) {
+        hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+      }
+      return 'audio-v2:fnv1a64-' + hash.toString(16).padStart(16, '0');
     }
-  }
-
-  function djb2Hex(str) {
-    let h = 5381;
-    for (let i = 0; i < str.length; i++) h = ((h << 5) + h) + str.charCodeAt(i);
-    let hex = (h >>> 0).toString(16);
-    while (hex.length < 8) hex = '0' + hex;
-    return hex;
-  }
-
-  async function computePreloadKey(text) {
-    const book = window.BOOK_ID || '';
-    const engine = getEngineName();
-    const hash = await sha256Hex(text || '');
-    return 'pre:' + book + ':' + engine + ':' + hash;
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return 'audio-v2:' + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
   }
 
   function openIDB() {
@@ -48,111 +35,114 @@
           const db = req.result;
           if (!db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs', { keyPath: 'key' });
         };
-        req.onsuccess = () => resolve(req.result);
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onclose = () => { idbPromise = null; };
+          db.onversionchange = () => { db.close(); idbPromise = null; };
+          resolve(db);
+        };
         req.onerror = () => reject(req.error);
       } catch (e) { reject(e); }
+    }).catch(error => {
+      idbPromise = null;
+      throw error;
     });
     return idbPromise;
   }
 
-  async function idbSet(key, blob) {
+  function matchesFilter(row, filter) {
+    if (filter?.engine && row.engine !== filter.engine) return false;
+    if (!filter?.book) return true;
+    // 旧记录不含目录，不能安全地归到当前书籍；仍可在“全部”中管理。
+    return row.book === filter.book && row.directory === (window.BOOK_DIR || '');
+  }
+
+  async function writeStore(operation, revision) {
     try {
       const db = await openIDB();
-      return await new Promise((resolve, reject) => {
+      if (revision !== undefined && revision !== preloadRevision) return false;
+      return await new Promise(resolve => {
         const tx = db.transaction('blobs', 'readwrite');
-        try {
-          const parts = String(key).split(':');
-          const book = parts[1] || '';
-          const engine = parts[2] || '';
-          tx.objectStore('blobs').put({ key, blob, updatedAt: Date.now(), book, engine });
-        } catch {
-          tx.objectStore('blobs').put({ key, blob, updatedAt: Date.now() });
-        }
         tx.oncomplete = () => resolve(true);
-        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => resolve(false);
+        operation(tx.objectStore('blobs'));
       });
     } catch { return false; }
   }
 
   async function idbGet(key) {
-    try {
-      const db = await openIDB();
-      const rec = await new Promise((resolve) => {
-        const tx = db.transaction('blobs', 'readonly');
-        const req = tx.objectStore('blobs').get(key);
-        req.onsuccess = () => resolve(req.result || null);
-        req.onerror = () => resolve(null);
-      });
-      if (!rec) return null;
-      try {
-        const tx = db.transaction('blobs', 'readwrite');
-        tx.objectStore('blobs').put({ key, blob: rec.blob, updatedAt: Date.now(), book: rec.book, engine: rec.engine });
-      } catch {}
-      return rec.blob || null;
-    } catch { return null; }
+    // 在同一事务中读取并更新时间，避免清理后又把旧记录写回。
+    let blob = null;
+    await writeStore(store => {
+      const req = store.get(key);
+      req.onsuccess = () => {
+        if (!req.result) return;
+        blob = req.result.blob;
+        store.put({ ...req.result, updatedAt: Date.now() });
+      };
+    });
+    return blob;
   }
 
   async function idbGetAll(filter = null) {
-    try {
-      const db = await openIDB();
-      const rows = await new Promise((resolve) => {
-        const tx = db.transaction('blobs', 'readonly');
-        const req = tx.objectStore('blobs').getAll();
-        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
-        req.onerror = () => resolve([]);
-      });
-      if (filter && (filter.book || filter.engine)) {
-        return rows.filter(r => (
-          (!filter.book || r.book === filter.book) &&
-          (!filter.engine || r.engine === filter.engine)
-        ));
-      }
-      return rows;
-    } catch { return []; }
+    const db = await openIDB();
+    const rows = await new Promise((resolve, reject) => {
+      const tx = db.transaction('blobs', 'readonly');
+      const req = tx.objectStore('blobs').getAll();
+      tx.oncomplete = () => resolve(req.result);
+      tx.onabort = () => reject(tx.error || new Error('读取本地缓存失败'));
+    });
+    return rows.filter(row => matchesFilter(row, filter));
   }
 
-  async function idbDelete(key) {
-    try {
-      const db = await openIDB();
-      return await new Promise((resolve) => {
-        const tx = db.transaction('blobs', 'readwrite');
-        const req = tx.objectStore('blobs').delete(key);
-        req.onsuccess = () => resolve(true);
-        req.onerror = () => resolve(false);
-      });
-    } catch { return false; }
+  function removeFromMemory(key) {
+    const row = preloadCacheByTextKey.get(key);
+    if (!row) return;
+    preloadCacheByTextKey.delete(key);
+    for (const [id, blob] of preloadCache) {
+      if (blob === row.blob) preloadCache.delete(id);
+    }
   }
 
-  async function idbClearAll(filter = null) {
-    try {
-      const db = await openIDB();
-      if (!filter || (!filter.book && !filter.engine)) {
-        return await new Promise((resolve) => {
-          const tx = db.transaction('blobs', 'readwrite');
-          const req = tx.objectStore('blobs').clear();
-          req.onsuccess = () => resolve(true);
-          req.onerror = () => resolve(false);
-        });
-      }
-      const rows = await idbGetAll(filter);
-      let ok = true;
-      for (const r of rows) {
-        const del = await new Promise((resolve) => {
-          const tx = db.transaction('blobs', 'readwrite');
-          const req = tx.objectStore('blobs').delete(r.key);
-          req.onsuccess = () => resolve(true);
-          req.onerror = () => resolve(false);
-        });
-        ok = ok && del;
-      }
-      return ok;
-    } catch { return false; }
+  async function deletePreloadEntry(key) {
+    const ok = await writeStore(store => store.delete(key));
+    if (ok) removeFromMemory(key);
+    return ok;
+  }
+
+  async function clearIDBPreload(filter = null) {
+    stopPreloadQueue();
+    if (!filter?.book && !filter?.engine) {
+      clearPreloadCache();
+      return writeStore(store => store.clear());
+    }
+    preloadRevision++;
+    for (const [key, row] of preloadCacheByTextKey) {
+      if (matchesFilter(row, filter)) removeFromMemory(key);
+    }
+    return writeStore(store => {
+      const request = store.openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        if (matchesFilter(cursor.value, filter)) cursor.delete();
+        cursor.continue();
+      };
+    });
+  }
+
+  async function listPreloadEntries(filter = null) {
+    const rows = await idbGetAll(filter);
+    return rows.sort((a, b) => b.updatedAt - a.updatedAt)
+      .map(({ key, book, engine, blob, updatedAt }) => ({ key, book, engine, size: blob?.size || 0, updatedAt }));
   }
 
   function ensureFetchWorker() {
     if (fetchWorker) return fetchWorker;
-    fetchWorker = new Worker('/static/workers/tts_fetch.worker.js');
-    fetchWorker.onmessage = (e) => {
+    const worker = new Worker('/static/workers/tts_fetch.worker.js');
+    fetchWorker = worker;
+    worker.onmessage = (e) => {
+      if (worker !== fetchWorker) return;
       const msg = e.data || {};
       if (msg.type === 'f32Chunk') {
         if (msg.preload) return;
@@ -185,37 +175,33 @@
         return;
       }
     };
-    fetchWorker.onerror = (e) => {
-      // 全局错误：拒绝所有挂起请求
-      for (const [idx, entry] of pending) {
-        try { entry.reject(new Error('WORKER_ERROR')); } catch {}
-      }
-      pending.clear();
+    worker.onerror = () => {
+      if (worker === fetchWorker) abortFetchWorker('WORKER_ERROR');
     };
-    return fetchWorker;
+    return worker;
   }
 
   function ensurePreloadWorker() {
     if (preloadWorker) return preloadWorker;
-    preloadWorker = new Worker('/static/workers/tts_preload.worker.js');
-    preloadWorker.onmessage = async (e) => {
+    const worker = new Worker('/static/workers/tts_preload.worker.js');
+    preloadWorker = worker;
+    worker.onmessage = async (e) => {
+      if (worker !== preloadWorker) return;
       const msg = e.data || {};
       if (msg.type === 'preload_blob') {
         try { preloadCache.set(msg.id, msg.blob); } catch {}
         try {
-          const t = preloadTextMap.get(msg.id);
-          if (t) {
-            const key = await computePreloadKey(t);
-            try { preloadCacheByTextKey.set(key, msg.blob); } catch {}
-            try { await idbSet(key, msg.blob); } catch {}
-            try { await enforceLimits(); } catch {}
+          if (msg.text && typeof msg.ttsParams === 'string') {
+            await setPreloadBlobByText(msg.text, msg.blob, msg.ttsParams);
           }
         } catch {}
-        try { if (typeof window.onTTSPreloadBlob === 'function') window.onTTSPreloadBlob(msg.id, msg.blob); } catch {}
+        if (worker === preloadWorker && typeof window.onTTSPreloadBlob === 'function') window.onTTSPreloadBlob(msg.id, msg.blob);
         return;
       }
     };
-    preloadWorker.onerror = () => {};
+    worker.onerror = () => {
+      if (worker === preloadWorker) stopPreloadQueue();
+    };
     return preloadWorker;
   }
 
@@ -225,7 +211,7 @@
     if (!text) return null;
 
     const worker = ensureFetchWorker();
-    const params = typeof window.getTTSParams === 'function' ? window.getTTSParams() : '';
+    const params = options.ttsParams ?? currentParams();
 
     return new Promise((resolve, reject) => {
       pending.set(index, { resolve, reject });
@@ -233,104 +219,138 @@
     });
   }
 
-  function abortFetchWorker() {
+  function abortFetchWorker(reason = 'ABORTED') {
     if (fetchWorker) {
-      try { fetchWorker.postMessage({ type: 'stop' }); } catch {}
+      fetchWorker.onmessage = fetchWorker.onerror = null;
+      fetchWorker.terminate?.();
+      fetchWorker = null;
     }
+    for (const entry of pending.values()) entry.reject(new Error(reason));
+    pending.clear();
   }
 
   function startPreloadQueue(texts) {
     const worker = ensurePreloadWorker();
-    const params = typeof window.getTTSParams === 'function' ? window.getTTSParams() : '';
+    const params = currentParams();
     const tasks = (texts || []).map((t, i) => ({ id: i, text: t }));
-    try { preloadTextMap.clear(); } catch {}
-    try { for (const t of tasks) { preloadTextMap.set(t.id, t.text); } } catch {}
+    preloadCache.clear();
     try { worker.postMessage({ type: 'start', tasks, ttsParams: params }); } catch {}
   }
 
   function stopPreloadQueue() {
     if (preloadWorker) {
       try { preloadWorker.postMessage({ type: 'stop' }); } catch {}
+      preloadWorker.terminate?.();
+      preloadWorker = null;
     }
   }
 
   function setPreloadBlob(id, blob) { try { preloadCache.set(id, blob); } catch {} }
   function getPreloadBlob(id) { try { return preloadCache.get(id) || null; } catch { return null; } }
-  function clearPreloadCache() { try { preloadCache.clear(); } catch {} try { preloadTextMap.clear(); } catch {} try { preloadCacheByTextKey.clear(); } catch {} }
+  function clearPreloadCache() {
+    preloadRevision++;
+    preloadCache.clear();
+    preloadCacheByTextKey.clear();
+  }
 
-  async function setPreloadBlobByText(text, blob) {
+  async function setPreloadBlobByText(text, blob, params = currentParams()) {
     try {
-      const key = await computePreloadKey(text);
-      preloadCacheByTextKey.set(key, blob);
-      await idbSet(key, blob);
-      await enforceLimits();
+      const revision = preloadRevision;
+      const book = window.BOOK_ID || '';
+      const directory = window.BOOK_DIR || '';
+      const engine = new URLSearchParams(params).get('engine') || 'edge';
+      const key = await audioCacheKey(text, params);
+      if (revision !== preloadRevision) return;
+      const record = { key, blob, updatedAt: Date.now(), book, directory, engine };
+      removeFromMemory(key);
+      preloadCacheByTextKey.set(key, record);
+      trimMemory();
+      if (await writeStore(store => store.put(record), revision)) await trimStore();
     } catch {}
   }
 
-  async function getPreloadBlobByText(text) {
+  async function getPreloadBlobByText(text, params = currentParams()) {
     try {
-      const key = await computePreloadKey(text);
-      const mem = preloadCacheByTextKey.get(key);
-      if (mem) return mem;
-      return await idbGet(key);
+      const revision = preloadRevision;
+      const key = await audioCacheKey(text, params);
+      if (revision !== preloadRevision) return null;
+      const blob = preloadCacheByTextKey.get(key)?.blob || await idbGet(key);
+      return revision === preloadRevision ? blob : null;
     } catch { return null; }
   }
 
   let preloadLimits = { maxItems: 300, maxTotalMB: 512 };
+  function validLimit(value) {
+    return Number.isSafeInteger(value) && value >= 0;
+  }
+
   try {
     const saved = localStorage.getItem('TTS_PRELOAD_LIMITS');
     if (saved) {
       const obj = JSON.parse(saved);
-      if (obj && Number.isFinite(obj.maxItems) && Number.isFinite(obj.maxTotalMB)) preloadLimits = obj;
+      if (obj && validLimit(obj.maxItems) && validLimit(obj.maxTotalMB)) preloadLimits = obj;
     }
   } catch {}
 
-  function setPreloadLimits(limits) {
+  function setPreloadLimits({ maxItems = preloadLimits.maxItems, maxTotalMB = preloadLimits.maxTotalMB } = {}) {
+    if (!validLimit(maxItems) || !validLimit(maxTotalMB)) return false;
+    preloadLimits = { maxItems, maxTotalMB };
     try {
-      if (!limits) return;
-      const maxItems = Number.isFinite(limits.maxItems) ? limits.maxItems : preloadLimits.maxItems;
-      const maxTotalMB = Number.isFinite(limits.maxTotalMB) ? limits.maxTotalMB : preloadLimits.maxTotalMB;
-      preloadLimits = { maxItems, maxTotalMB };
       localStorage.setItem('TTS_PRELOAD_LIMITS', JSON.stringify(preloadLimits));
-    } catch {}
+      return true;
+    } catch { return null; } // 本页仍可使用，刷新后无法保留
   }
 
-  function getPreloadLimits() { return preloadLimits; }
+  function getPreloadLimits() { return { ...preloadLimits }; }
+
+  function excessEntries(rows) {
+    const { maxItems, maxTotalMB } = preloadLimits;
+    const maxBytes = maxTotalMB * 1024 * 1024;
+    let bytes = rows.reduce((sum, row) => sum + (row.blob?.size || 0), 0);
+    if (rows.length <= maxItems && bytes <= maxBytes) return [];
+    rows.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+    let removed = 0;
+    while (rows.length - removed > maxItems || bytes > maxBytes) {
+      bytes -= rows[removed++].blob?.size || 0;
+    }
+    return rows.slice(0, removed);
+  }
+
+  function trimMemory() {
+    for (const row of excessEntries([...preloadCacheByTextKey.values()])) removeFromMemory(row.key);
+  }
+
+  async function trimStore() {
+    // 读列表和淘汰在一个事务中完成，避免并发写入后按旧快照删除新记录。
+    let removed = [];
+    const ok = await writeStore(store => {
+      const req = store.getAll();
+      req.onsuccess = () => {
+        removed = excessEntries(req.result);
+        for (const row of removed) store.delete(row.key);
+      };
+    });
+    if (ok) {
+      for (const row of removed) {
+        if (preloadCacheByTextKey.get(row.key)?.updatedAt <= row.updatedAt) removeFromMemory(row.key);
+      }
+    }
+    return ok;
+  }
 
   async function enforceLimits() {
-    try {
-      const all = await idbGetAll();
-      let count = all.length;
-      let totalBytes = 0;
-      for (const r of all) totalBytes += (r.blob?.size || 0);
-      const maxItems = preloadLimits.maxItems;
-      const maxBytes = preloadLimits.maxTotalMB * 1024 * 1024;
-      if (count <= maxItems && totalBytes <= maxBytes) return true;
-      all.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
-      while ((count > maxItems) || (totalBytes > maxBytes)) {
-        const r = all.shift();
-        if (!r) break;
-        await idbDelete(r.key);
-        count--;
-        totalBytes -= (r.blob?.size || 0);
-      }
-      return true;
-    } catch { return false; }
+    trimMemory();
+    return trimStore();
   }
 
   async function getPreloadStats(filter = null) {
-    try {
-      const all = await idbGetAll(filter);
-      const count = all.length;
-      let totalBytes = 0;
-      for (const r of all) totalBytes += (r.blob?.size || 0);
-      return { count, totalBytes, totalMB: +(totalBytes / 1024 / 1024).toFixed(2) };
-    } catch { return { count: 0, totalBytes: 0, totalMB: 0 }; }
+    const all = await idbGetAll(filter);
+    const totalBytes = all.reduce((sum, row) => sum + (row.blob?.size || 0), 0);
+    return { count: all.length, totalBytes, totalMB: +(totalBytes / 1024 / 1024).toFixed(2) };
   }
 
-  async function clearIDBPreload(filter = null) { try { return await idbClearAll(filter); } catch { return false; } }
-
   window.TTS = {
+    audioCacheKey,
     fetchAudioViaWorker,
     abortFetchWorker,
     startPreloadQueue,
@@ -344,6 +364,8 @@
     getPreloadLimits,
     enforceLimits,
     getPreloadStats,
+    listPreloadEntries,
+    deletePreloadEntry,
     clearIDBPreload,
   };
 })();

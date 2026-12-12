@@ -13,9 +13,11 @@ IndexTTS2 Web API（FastAPI）
 """
 
 import argparse
+import filecmp
+import hashlib
 import os
 import sys
-import time
+import tempfile
 from datetime import datetime
 from typing import List, Optional, Union
 import base64
@@ -29,7 +31,7 @@ from concurrent.futures import ProcessPoolExecutor
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 import uvicorn
 import shutil
 from pathlib import Path
@@ -337,6 +339,7 @@ class Preset(BaseModel):
     emo_weight: float
     emo_vector: List[float]
     emo_text: str
+    use_emo_text: Optional[bool] = None
     emo_random: bool
     max_tokens: int
     interval_silence: int
@@ -354,9 +357,10 @@ class Preset(BaseModel):
 
 def _build_output_dir(custom_dir: Optional[str]) -> str:
     if custom_dir:
+        os.makedirs(custom_dir, exist_ok=True)
         return custom_dir
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return os.path.join(DEFAULT_OUTPUT_ROOT, f"job_{ts}_{int(time.time() * 1000)}")
+    return tempfile.mkdtemp(prefix=f"job_{ts}_", dir=DEFAULT_OUTPUT_ROOT)
 
 
 def _guess_media_type(fmt: str) -> str:
@@ -368,6 +372,10 @@ def _guess_media_type(fmt: str) -> str:
 
 def _safe_json_response(error_msg: str, status: int = 400):
     return JSONResponse(status_code=status, content={"message": error_msg})
+
+
+def _requires_single_process():
+    return _safe_json_response("多进程模式不支持此操作，请使用 --num-processes 1 启动服务。", status=501)
 
 
 def _file_chunk_generator(path: str, chunk_size: int = 65536):
@@ -384,6 +392,9 @@ async def health():
     return {"status": "ok"}
 
 
+REFERENCE_AUDIO_EXTS = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"}
+
+
 @app.post("/upload_audio")
 async def upload_audio(audio_file: UploadFile = File(...)):
     """
@@ -391,56 +402,48 @@ async def upload_audio(audio_file: UploadFile = File(...)):
     
     返回上传后的文件路径，可用于后续的 spk_audio_prompt 或 emo_audio_prompt
     """
+    original = Path((audio_file.filename or "uploaded_audio").replace("\\", "/")).name
+    if (Path(original).suffix.lower() not in REFERENCE_AUDIO_EXTS
+            and not (audio_file.content_type or "").lower().startswith("audio/")):
+        return _safe_json_response("请选择音频文件", status=400)
+    name = "".join(c for c in original if c.isalnum() or c in "._-") or "uploaded_audio"
+    if not Path(name).suffix:
+        name += ".wav"
+
+    temp = None
     try:
-        # 读取文件内容
-        file_content = await audio_file.read()
-        
-        # 检查文件是否为空
-        if not file_content or len(file_content) == 0:
-            return _safe_json_response("上传的文件为空", status=400)
-        
-        # 检查文件类型（允许更宽松的检查，因为某些客户端可能不发送正确的 content_type）
-        if audio_file.content_type and not audio_file.content_type.startswith("audio/"):
-            # 如果不是音频类型，检查文件扩展名
-            filename = audio_file.filename or ""
-            if not any(filename.lower().endswith(ext) for ext in [".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"]):
-                return _safe_json_response(f"不支持的文件类型: {audio_file.content_type}", status=400)
-        
-        # 生成唯一文件名
-        import hashlib
-        file_hash = hashlib.md5(file_content).hexdigest()[:8]
-        file_ext = os.path.splitext(audio_file.filename or "audio")[1] or ".wav"
-        original_filename = audio_file.filename or "uploaded_audio"
-        safe_filename = f"{file_hash}_{original_filename}"
-        # 清理文件名，保留更多字符
-        safe_filename = "".join(c for c in safe_filename if c.isalnum() or c in "._-")
-        if not safe_filename.endswith(file_ext):
-            safe_filename += file_ext
-        
-        save_path = os.path.join(UPLOAD_AUDIO_DIR, safe_filename)
-        
-        # 确保目录存在
         os.makedirs(UPLOAD_AUDIO_DIR, exist_ok=True)
-        
-        # 保存文件
-        with open(save_path, "wb") as f:
-            f.write(file_content)
-        
-        # 验证文件是否成功保存
-        if not os.path.exists(save_path) or os.path.getsize(save_path) == 0:
-            return _safe_json_response("文件保存失败", status=500)
-        
+        digest = hashlib.md5()
+        with tempfile.NamedTemporaryFile(dir=UPLOAD_AUDIO_DIR, delete=False) as f:
+            temp = Path(f.name)
+            while chunk := await audio_file.read(1024 * 1024):
+                digest.update(chunk)
+                f.write(chunk)
+            size = f.tell()
+        if not size:
+            return _safe_json_response("上传的文件为空", status=400)
+
+        # 兼容既有文件名。短摘要只用于定位，复用前仍需逐字节核对。
+        safe_filename = f"{digest.hexdigest()[:8]}_{name}"
+        save_path = os.path.join(UPLOAD_AUDIO_DIR, safe_filename)
+        if os.path.exists(save_path):
+            if not filecmp.cmp(temp, save_path, shallow=False):
+                return _safe_json_response("参考音频文件名冲突，请更换文件名", status=409)
+        else:
+            os.replace(temp, save_path)
+            temp = None
         return {
             "message": "success",
             "file_path": save_path,
             "relative_path": os.path.relpath(save_path, now_dir),
             "filename": safe_filename,
-            "file_size": len(file_content)
+            "file_size": size
         }
-    except Exception as e:
-        import traceback
-        error_msg = f"upload failed: {str(e)}\n{traceback.format_exc()}"
-        return _safe_json_response(error_msg, status=500)
+    except (OSError, ValueError) as e:
+        return _safe_json_response(f"upload failed: {e}", status=500)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 @app.get("/uploaded_audios")
@@ -451,14 +454,20 @@ async def get_uploaded_audios():
     
     audios = []
     for f in os.listdir(UPLOAD_AUDIO_DIR):
-        if f.lower().endswith(('.wav', '.mp3', '.flac', '.ogg', '.m4a', '.aac')):
+        if Path(f).suffix.lower() in REFERENCE_AUDIO_EXTS:
             path = os.path.join(UPLOAD_AUDIO_DIR, f)
+            if not os.path.isfile(path):
+                continue
+            try:
+                info = os.stat(path)
+            except FileNotFoundError:
+                continue
             audios.append({
                 "filename": f,
                 "path": path,
                 "relative_path": os.path.relpath(path, now_dir),
-                "size": os.path.getsize(path),
-                "modified": os.path.getmtime(path)
+                "size": info.st_size,
+                "modified": info.st_mtime
             })
     # 按修改时间倒序
     audios.sort(key=lambda x: x["modified"], reverse=True)
@@ -476,52 +485,58 @@ async def list_presets():
             try:
                 with open(os.path.join(PRESETS_DIR, f), "r", encoding="utf-8") as file:
                     data = json.load(file)
-                    # 确保 name 字段存在
-                    if "name" not in data:
+                    if not isinstance(data, dict):
+                        continue
+                    if not isinstance(data.get("name"), str) or not data["name"]:
                         data["name"] = f[:-5]
                     presets.append(data)
             except Exception:
                 pass
     # 按创建时间倒序
-    presets.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    presets.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
     return presets
+
+
+def _preset_path(name: str) -> Path:
+    """保留旧文件命名规则，同时核对文件内部的原始名称。"""
+    safe_name = "".join(c for c in name if c.isalnum() or c in "._- ")
+    if not safe_name.strip():
+        raise HTTPException(400, detail="Invalid preset name")
+    path = Path(PRESETS_DIR) / (safe_name + ".json")
+    if path.exists():
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(stored, dict) or (stored.get("name") or safe_name) != name:
+            raise HTTPException(409, detail="预设文件名与已有预设冲突，请更换名称")
+    return path
 
 
 @app.post("/presets")
 async def save_preset(preset: Preset):
     """保存预设"""
-    if not preset.name:
-        return _safe_json_response("Preset name is required", status=400)
-    
-    # 清理名称
-    safe_name = "".join(c for c in preset.name if c.isalnum() or c in "._- ")
-    if not safe_name:
-        return _safe_json_response("Invalid preset name", status=400)
-        
-    preset.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    file_path = os.path.join(PRESETS_DIR, f"{safe_name}.json")
-    
+    temp = None
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
+        path = _preset_path(preset.name)
+        preset.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=PRESETS_DIR, delete=False) as f:
+            temp = Path(f.name)
             json.dump(preset.model_dump(), f, ensure_ascii=False, indent=2)
-    except Exception as e:
+        os.replace(temp, path)
+    except (OSError, ValueError) as e:
         return _safe_json_response(f"Save preset failed: {e}", status=500)
-        
-    return {"message": "success", "name": safe_name}
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+    return {"message": "success", "name": preset.name}
 
 
 @app.delete("/presets/{name}")
 async def delete_preset(name: str):
     """删除预设"""
-    safe_name = "".join(c for c in name if c.isalnum() or c in "._- ")
-    file_path = os.path.join(PRESETS_DIR, f"{safe_name}.json")
-    
-    if not os.path.exists(file_path):
-        return _safe_json_response("Preset not found", status=404)
-        
     try:
-        os.remove(file_path)
-    except Exception as e:
+        _preset_path(name).unlink()
+    except FileNotFoundError:
+        return _safe_json_response("Preset not found", status=404)
+    except (OSError, ValueError) as e:
         return _safe_json_response(f"Delete preset failed: {e}", status=500)
         
     return {"message": "success"}
@@ -564,7 +579,6 @@ async def _tts_handler(req_dict: dict):
             )
 
     output_dir = _build_output_dir(req_dict.get("output_dir"))
-    os.makedirs(output_dir, exist_ok=True)
 
     try:
         # 使用 run_in_threadpool 在线程池中运行阻塞的推理函数
@@ -628,7 +642,7 @@ async def tts_get(
     output_dir: Optional[str] = None,
     emo_audio_prompt: Optional[str] = None,
     emo_alpha: float = 1.0,
-    emo_vector: Optional[str] = None,  # JSON字符串格式
+    emo_vector: Optional[str] = None,
     use_emo_text: bool = False,
     emo_text: Optional[str] = None,
     use_random: bool = False,
@@ -651,13 +665,19 @@ async def tts_get(
     verbose: bool = False,
 ):
     """GET方法支持，从query参数读取"""
+    if not text or not spk_audio_prompt:
+        return _safe_json_response("text 和 spk_audio_prompt 为必填参数")
+    try:
+        parsed_vector = json.loads(emo_vector) if emo_vector else None
+    except ValueError:
+        return _safe_json_response("emo_vector must be a JSON array of numbers", status=422)
     req_dict = {
         "text": text,
         "spk_audio_prompt": spk_audio_prompt,
         "output_dir": output_dir,
         "emo_audio_prompt": emo_audio_prompt,
         "emo_alpha": emo_alpha,
-        "emo_vector": json.loads(emo_vector) if emo_vector else None,
+        "emo_vector": parsed_vector,
         "use_emo_text": use_emo_text,
         "emo_text": emo_text,
         "use_random": use_random,
@@ -679,7 +699,11 @@ async def tts_get(
         "return_json_only": return_json_only,
         "verbose": verbose,
     }
-    return await _tts_handler(req_dict)
+    try:
+        request = TTSRequest(**req_dict)
+    except ValidationError as exc:
+        return _safe_json_response(str(exc), status=422)
+    return await tts(request)
 
 
 @app.post("/tts")
@@ -753,7 +777,6 @@ async def tts_stream(req: TTSRequest):
         return _safe_json_response("text 和 spk_audio_prompt 为必填参数")
 
     output_dir = _build_output_dir(req.output_dir)
-    os.makedirs(output_dir, exist_ok=True)
 
     try:
         result = await run_in_threadpool(
@@ -810,9 +833,7 @@ async def tts_realtime(req: TTSRequest):
         return _safe_json_response("text 和 spk_audio_prompt 为必填参数")
 
     output_dir = _build_output_dir(req.output_dir)
-    os.makedirs(output_dir, exist_ok=True)
-
-    q: "queue.Queue[dict]" = queue.Queue()
+    q = tts_engine.get_ipc_queue() if args.num_processes > 1 else queue.Queue()
 
     def progress_cb(current: int, total: int, seg_info: dict):
         # 只处理完成状态
@@ -836,128 +857,28 @@ async def tts_realtime(req: TTSRequest):
             q.put({"event": "error", "message": f"read segment failed: {e}"})
 
     def worker():
-        ipc_queue = None
-        stop_event = threading.Event()
-        
         try:
-            # 实时推理也需要加锁保护
-            if args.num_processes > 1:
-                # 获取一个跨进程队列
-                ipc_queue = tts_engine.get_ipc_queue()
-                
-                # 启动一个后台线程来搬运 IPC 队列的数据到本地队列 q
-                def pump_ipc():
-                    while not stop_event.is_set():
-                        try:
-                            # 设定超时，以便能够响应停止信号
-                            item = ipc_queue.get(timeout=0.1)
-                            q.put(item)
-                        except queue.Empty:
-                            continue
-                        except Exception:
-                            break
-                            
-                pump_thread = threading.Thread(target=pump_ipc, daemon=True)
-                pump_thread.start()
-                
-                result = tts_engine.infer_with_project(
-                    ipc_queue=ipc_queue,  # 传入 IPC 队列
-                    spk_audio_prompt=req.spk_audio_prompt,
-                    text=req.text,
-                    output_dir=output_dir,
-                    emo_audio_prompt=req.emo_audio_prompt,
-                    emo_alpha=req.emo_alpha,
-                    emo_vector=req.emo_vector,
-                    use_emo_text=req.use_emo_text,
-                    emo_text=req.emo_text,
-                    use_random=req.use_random,
-                    max_text_tokens_per_segment=req.max_text_tokens_per_segment,
-                    interval_silence_ms=req.interval_silence_ms,
-                    output_format=req.output_format,
-                    resume_project=req.resume_project,
-                    split_bucket=req.split_bucket,
-                    bucket_threshold=req.bucket_threshold,
-                    verbose=req.verbose,
-                    do_sample=req.do_sample,
-                    top_p=req.top_p,
-                    top_k=req.top_k,
-                    temperature=req.temperature,
-                    length_penalty=req.length_penalty,
-                    num_beams=req.num_beams,
-                    repetition_penalty=req.repetition_penalty,
-                    max_mel_tokens=req.max_mel_tokens,
-                    audio_bitdepth=req.audio_bitdepth,
-                    # progress_callback 会在 MultiProcessTTSEngine 内部被处理
-                )
-                
-                # 任务完成，停止搬运线程
-                stop_event.set()
-                pump_thread.join(timeout=1.0)
-                
+            # 片段和结束事件使用同一队列，确保所有片段先于结束事件送达。
+            if hasattr(req, "model_dump"):
+                infer_args = req.model_dump(exclude={"return_json_only"})
             else:
-                with inference_mutex:
-                    result = tts_engine.infer_with_project(
-                        spk_audio_prompt=req.spk_audio_prompt,
-                        text=req.text,
-                        output_dir=output_dir,
-                        emo_audio_prompt=req.emo_audio_prompt,
-                        emo_alpha=req.emo_alpha,
-                        emo_vector=req.emo_vector,
-                        use_emo_text=req.use_emo_text,
-                        emo_text=req.emo_text,
-                        use_random=req.use_random,
-                        max_text_tokens_per_segment=req.max_text_tokens_per_segment,
-                        interval_silence_ms=req.interval_silence_ms,
-                        output_format=req.output_format,
-                        resume_project=req.resume_project,
-                        split_bucket=req.split_bucket,
-                        bucket_threshold=req.bucket_threshold,
-                        verbose=req.verbose,
-                        do_sample=req.do_sample,
-                        top_p=req.top_p,
-                        top_k=req.top_k,
-                        temperature=req.temperature,
-                        length_penalty=req.length_penalty,
-                        num_beams=req.num_beams,
-                        repetition_penalty=req.repetition_penalty,
-                        max_mel_tokens=req.max_mel_tokens,
-                        audio_bitdepth=req.audio_bitdepth,
-                        progress_callback=progress_cb,
-                    )
+                infer_args = req.dict(exclude={"return_json_only"})
+            infer_args["output_dir"] = output_dir
+            if args.num_processes > 1:
+                infer_args["ipc_queue"] = q
+            else:
+                infer_args["progress_callback"] = progress_cb
+            result = safe_infer_with_project(**infer_args)
             q.put({"event": "done", **result})
-        except Exception as e:  # pragma: no cover
+        except Exception as e:
             q.put({"event": "error", "message": f"infer failed: {e}"})
         finally:
-            stop_event.set() # 确保线程退出
             q.put({"event": "__end__"})
 
-    # 这里的worker已经是独立的线程，不会阻塞主线程，无需 run_in_threadpool
     threading.Thread(target=worker, daemon=True).start()
 
     def stream():
         while True:
-            # 如果是多进程模式，我们需要轮询 ipc_queue
-            # 但这里我们简化逻辑：worker 线程会把 ipc_queue 的内容搬运到 q 中
-            # 实际上，上面的 worker 函数是在线程中运行的，它负责等待结果
-            
-            # 对于多进程流式，我们需要一种机制来搬运数据
-            # 由于 pool.apply 是阻塞的，worker 函数会一直等到推理完成
-            # 所以我们需要另一个线程或者在 worker 函数中边等边搬运？
-            # 不，pool.apply 是在 worker 线程中调用的。
-            # 但是，pool.apply 会阻塞直到整个任务完成。
-            # 这意味着在任务进行中，我们无法从 pool.apply 的返回值获取数据。
-            # 数据必须通过 ipc_queue 实时传回来。
-            
-            # 所以，我们需要一个单独的线程来读取 ipc_queue 并放入 q
-            # 但是为了简化，我们让 worker 线程只负责提交任务
-            # 而读取 ipc_queue 的工作... 比较麻烦，因为我们不知道何时结束。
-            # 改进方案：使用一个共享的 ipc_queue，并在 worker 线程中启动一个子线程来读取它？
-            # 或者，直接让 stream 函数读取 q。
-            # 问题是：谁负责从 ipc_queue 读取数据放入 q？
-            
-            # 让我们修改 worker 函数，使其支持多进程的流式搬运
-            pass
-            
             item = q.get()
             if item.get("event") == "__end__":
                 break
@@ -1004,6 +925,8 @@ async def regenerate_segment(req: RegenerateRequest):
 async def set_gpt_weights(weights_path: str = None):
     if not weights_path:
         return _safe_json_response("weights_path is required")
+    if args.num_processes > 1:
+        return _requires_single_process()
     try:
         return tts_engine.set_gpt_weights(weights_path)
     except Exception as e:  # pragma: no cover
@@ -1014,6 +937,8 @@ async def set_gpt_weights(weights_path: str = None):
 async def set_s2mel_weights(weights_path: str = None):
     if not weights_path:
         return _safe_json_response("weights_path is required")
+    if args.num_processes > 1:
+        return _requires_single_process()
     try:
         return tts_engine.set_s2mel_weights(weights_path)
     except Exception as e:  # pragma: no cover
@@ -1024,6 +949,8 @@ async def set_s2mel_weights(weights_path: str = None):
 async def set_bigvgan_weights(weights_path: str = None, use_cuda_kernel: Optional[bool] = None):
     if not weights_path:
         return _safe_json_response("weights_path is required")
+    if args.num_processes > 1:
+        return _requires_single_process()
     try:
         return tts_engine.set_bigvgan_weights(weights_path, use_cuda_kernel)
     except Exception as e:  # pragma: no cover
@@ -1032,6 +959,8 @@ async def set_bigvgan_weights(weights_path: str = None, use_cuda_kernel: Optiona
 
 @app.get("/project_info")
 async def project_info(output_dir: str):
+    if args.num_processes > 1:
+        return _requires_single_process()
     try:
         info = tts_engine.get_project_info(output_dir)
     except Exception as e:  # pragma: no cover
@@ -1055,6 +984,8 @@ async def preview_split(req: PreviewRequest):
     """预览文本分段结果"""
     if not req.text:
         return []
+    if args.num_processes > 1:
+        return _requires_single_process()
 
     def _split():
         # 使用 tts_engine 的分词器

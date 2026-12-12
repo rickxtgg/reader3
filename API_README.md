@@ -21,6 +21,7 @@ python api.py -a 0.0.0.0 -p 9881 -c checkpoints/config.yaml -m checkpoints
 
 ### 启动参数说明
 
+- `--num-processes` 指定推理进程数，默认值为 1。项目查询、分段预览和在线切换权重需要单进程模式。多进程模式下请求这些操作会返回 HTTP 501。
 - `-a, --bind_addr`: 绑定地址，默认 `127.0.0.1`
 - `-p, --port`: 监听端口，默认 `9881`（避免与GPT-SoVITS的9880冲突）
 - `-c, --config`: 配置文件路径，默认 `checkpoints/config.yaml`

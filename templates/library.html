@@ -141,6 +141,7 @@
             transition: background 0.2s;
         }
         .btn:hover { background: #2980b9; }
+        .resume-link { margin-left: 12px; color: #246e9f; font-size: 0.9em; }
         
         .empty-msg {
             text-align: center;
@@ -210,6 +211,7 @@
             </div>
             <div class="jobs-section">
                 <div style="color:#555; font-size:0.9em;">📥 导入任务进度</div>
+                <div id="job-warning" role="status" style="color:#b44; font-size:0.85em;"></div>
                 <div id="job-list" class="job-list"></div>
             </div>
             <div class="add-dir-form">
@@ -223,9 +225,10 @@
                 <input type="file" id="import-files" accept=".epub,.mobi,.azw3,.fb2,.txt,.pdf" multiple style="display:none">
                 <input type="file" id="import-dir" accept=".epub,.mobi,.azw3,.fb2,.txt,.pdf" multiple webkitdirectory style="display:none">
             </div>
-            <p class="refresh-hint">💡 添加目录后会自动扫描其中的 *_data 书籍文件夹</p>
+            <p class="refresh-hint">选择文件夹会上传其中支持的电子书。“自动扫描书籍”会检查已配置目录中的 *_data 书籍文件夹。</p>
         </div>
 
+        <div id="book-cards" data-library-revision="{{ library_revision }}">
         {% if not books %}
             <div class="empty-msg">
                 <p>📖 暂无书籍</p>
@@ -239,7 +242,8 @@
             <div class="book-card">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
                     <label style="display:flex; align-items:center; gap:6px; color:#555; font-size:0.9em;">
-                        <input type="checkbox" class="book-select" data-id="{{ book.id }}" data-dir="{{ book.location }}">
+                        <input type="checkbox" class="book-select" data-id="{{ book.id }}" data-dir="{{ book.location }}"
+                               data-progress-key="{{ book.progress_key }}" data-revision="{{ book.revision }}">
                         选择
                     </label>
                     {% if book.progress_detail %}
@@ -247,7 +251,7 @@
                     {% endif %}
                 </div>
                 {% if book.cover %}
-                <img src="/read/{{ book.id }}/images/{{ book.cover|urlencode }}?dir={{ book.location|urlencode }}" alt="封面" class="book-cover">
+                <img src="/read/{{ book.id|urlencode }}/images/{{ book.cover|urlencode }}?dir={{ book.location|urlencode }}" alt="封面" class="book-cover">
                 {% endif %}
                 <div class="book-title">{{ book.title }}</div>
                 <div class="book-meta">
@@ -260,7 +264,7 @@
                         <div class="progress-fill" data-progress="{{ book.progress_percent }}"></div>
                     </div>
                     <div class="progress-text">
-                        上次进度：第 {{ (book.progress.chapter_index or 0) + 1 }} / {{ book.chapters }} 节（{{ book.progress_percent }}%）
+                        上次朗读：第 {{ (book.progress.chapter_index or 0) + 1 }} / {{ book.chapters }} 节（{{ book.progress_percent }}%）
                     </div>
                     {% if book.progress_detail %}
                     <div class="progress-detail">当前章节：{{ book.progress_detail.chapter_title }}</div>
@@ -271,9 +275,14 @@
                 {% if book.location and book.location != '.' %}
                 <div class="book-location">📁 {{ book.location }}</div>
                 {% endif %}
-                <a href="/read/{{ book.id }}?dir={{ book.location|urlencode }}" class="btn">开始阅读</a>
+                <a href="/read/{{ book.id|urlencode }}?dir={{ book.location|urlencode }}&amp;from_start=1" class="btn">开始阅读</a>
+                <a href="/read/{{ book.id|urlencode }}?dir={{ book.location|urlencode }}" class="resume-link" hidden
+                   data-progress-key="{{ book.progress_key }}" data-book-id="{{ book.id }}"
+                   data-legacy-progress="{{ '1' if book.legacy_progress else '0' }}"
+                   data-chapters="{{ book.chapters }}">继续阅读</a>
             </div>
             {% endfor %}
+        </div>
         </div>
         <div style="display:flex; align-items:center; gap:10px; margin-top:16px;">
             <button onclick="deleteSelected()" style="background:#e67e22; color:#fff; border:none; padding:8px 12px; border-radius:4px; cursor:pointer;">删除所选（移入备份区）</button>
@@ -291,7 +300,7 @@
                         <input type="number" step="0.1" min="0" id="cfg-reading-interval" style="padding:4px 8px; border:1px solid #ddd; border-radius:4px; width:140px;">
                     </label>
                     <label style="display:flex; flex-direction:column; gap:4px;">
-                        <span>导入任务队列最大条数</span>
+                        <span>已结束的导入任务保留条数（0 不限）</span>
                         <input type="number" step="1" min="0" id="cfg-import-max" style="padding:4px 8px; border:1px solid #ddd; border-radius:4px; width:140px;">
                     </label>
                     <label style="display:flex; flex-direction:column; gap:4px;">
@@ -300,13 +309,14 @@
                     </label>
                 </div>
                 <div style="margin-top:10px; display:flex; align-items:center; gap:10px;">
-                    <button onclick="saveAdvancedSettings()" style="background:#27ae60; color:#fff; border:none; padding:6px 14px; border-radius:4px; cursor:pointer;">保存设置</button>
+                    <button id="save-advanced" onclick="saveAdvancedSettings()" style="background:#27ae60; color:#fff; border:none; padding:6px 14px; border-radius:4px; cursor:pointer;">保存设置</button>
                     <span id="advanced-settings-status" style="font-size:0.85em; color:#888;"></span>
                 </div>
             </div>
         </div>
         <div id="trash-section" class="jobs-section" style="display:none; margin-top:12px;">
             <div style="color:#555; font-size:0.9em;">🗑️ 备份区</div>
+            <div id="trash-warning" role="status" style="color:#b44; font-size:0.85em;"></div>
             <div id="trash-list" class="job-list"></div>
             <div style="margin-top:8px;">
                 <button onclick="clearTrash()" style="background:#c0392b; color:#fff; border:none; padding:6px 10px; border-radius:4px; cursor:pointer;">清空备份区</button>
@@ -314,7 +324,18 @@
         </div>
     </div>
 
+    <script src="/static/js/reading-position.js"></script>
     <script>
+        if (window.ReadingPosition) {
+            // 封面加载慢时也要立即显示继续阅读；往返缓存恢复页面时重新核对位置。
+            ReadingPosition.refreshShelf();
+            window.addEventListener('pageshow', event => {
+                if (event.persisted) ReadingPosition.refreshShelf();
+            });
+            window.addEventListener('storage', event => {
+                if (!event.key || event.key.startsWith('reader3_scroll_')) ReadingPosition.refreshShelf();
+            });
+        }
         const JOB_POLL_INTERVAL_MS = 2000;
 
         function showMessage(type, text) {
@@ -352,48 +373,66 @@
             }
         }
 
+        const advancedFields = {
+            reading_progress_save_interval: document.getElementById('cfg-reading-interval'),
+            import_jobs_max: document.getElementById('cfg-import-max'),
+            cache_max_books: document.getElementById('cfg-cache-max'),
+        };
+        let advancedBusy = false;
+        function setAdvancedBusy(busy) {
+            advancedBusy = busy;
+            for (const input of Object.values(advancedFields)) input.disabled = busy;
+            document.getElementById('save-advanced').disabled = busy;
+        }
+
         async function loadAdvancedSettings() {
+            if (advancedBusy) return;
+            setAdvancedBusy(true);
             const statusEl = document.getElementById('advanced-settings-status');
             if (statusEl) statusEl.textContent = '加载中...';
             try {
-                const resp = await fetch('/api/config/advanced');
+                const resp = await fetch('/api/config/advanced', { cache: 'no-store', signal: window.AbortSignal?.timeout?.(15000) });
                 if (!resp.ok) {
                     if (statusEl) statusEl.textContent = '加载失败';
                     return;
                 }
                 const data = await resp.json();
-                const intervalInput = document.getElementById('cfg-reading-interval');
-                const importMaxInput = document.getElementById('cfg-import-max');
-                const cacheMaxInput = document.getElementById('cfg-cache-max');
-                if (intervalInput) intervalInput.value = data.reading_progress_save_interval ?? '';
-                if (importMaxInput) importMaxInput.value = data.import_jobs_max ?? '';
-                if (cacheMaxInput) cacheMaxInput.value = data.cache_max_books ?? '';
+                for (const [name, input] of Object.entries(advancedFields)) {
+                    // 面板折叠再展开时，保留尚未提交的修改。
+                    const edited = input.value && input.value !== input.dataset.saved;
+                    input.dataset.saved = String(data[name] ?? '');
+                    if (!edited) input.value = input.dataset.saved;
+                }
                 if (statusEl) statusEl.textContent = '';
             } catch (e) {
                 if (statusEl) statusEl.textContent = '加载失败: ' + e.message;
+            } finally {
+                setAdvancedBusy(false);
             }
         }
 
         async function saveAdvancedSettings() {
+            if (advancedBusy) return;
             const statusEl = document.getElementById('advanced-settings-status');
-            const intervalInput = document.getElementById('cfg-reading-interval');
-            const importMaxInput = document.getElementById('cfg-import-max');
-            const cacheMaxInput = document.getElementById('cfg-cache-max');
             const payload = {};
-            if (intervalInput && intervalInput.value !== '') {
-                payload.reading_progress_save_interval = parseFloat(intervalInput.value);
-            }
-            if (importMaxInput && importMaxInput.value !== '') {
-                payload.import_jobs_max = parseInt(importMaxInput.value, 10);
-            }
-            if (cacheMaxInput && cacheMaxInput.value !== '') {
-                payload.cache_max_books = parseInt(cacheMaxInput.value, 10);
+            for (const [name, input] of Object.entries(advancedFields)) {
+                if (!input.validity?.badInput && (!input.value || input.value === input.dataset.saved)) continue;
+                const value = Number(input.value);
+                const interval = name === 'reading_progress_save_interval';
+                if (input.validity?.badInput || !Number.isFinite(value) || value < 0 ||
+                        (!interval && !Number.isSafeInteger(value))) {
+                    statusEl.textContent = interval ? '写盘间隔必须为非负数' : '任务保留条数和缓存数量必须为非负整数';
+                    input.focus?.();
+                    return;
+                }
+                payload[name] = value;
             }
             if (Object.keys(payload).length === 0) {
                 if (statusEl) statusEl.textContent = '没有需要保存的内容';
                 return;
             }
             if (statusEl) statusEl.textContent = '保存中...';
+            setAdvancedBusy(true);
             try {
                 const resp = await fetch('/api/config/advanced', {
                     method: 'POST',
@@ -402,13 +441,19 @@
                 });
                 const data = await resp.json();
                 if (resp.ok && data.success) {
+                    for (const [name, value] of Object.entries(payload)) {
+                        const input = advancedFields[name];
+                        input.value = input.dataset.saved = String(data.config?.[name] ?? value);
+                    }
                     if (statusEl) statusEl.textContent = '已保存';
-                    setTimeout(() => { if (statusEl) statusEl.textContent = ''; }, 1500);
+                    setTimeout(() => { if (statusEl?.textContent === '已保存') statusEl.textContent = ''; }, 1500);
                 } else {
                     if (statusEl) statusEl.textContent = '保存失败: ' + (data.detail || '未知错误');
                 }
             } catch (e) {
                 if (statusEl) statusEl.textContent = '保存失败: ' + e.message;
+            } finally {
+                setAdvancedBusy(false);
             }
         }
 
@@ -423,11 +468,12 @@
             input.click();
         }
         
+        const removingDirectories = new Set();
         async function removeDirectory(path) {
-            if (!confirm('确定要移除这个目录吗？\n' + path)) {
+            if (removingDirectories.has(path) || !confirm('确定要移除这个目录吗？\n' + path)) {
                 return;
             }
-            
+            removingDirectories.add(path);
             try {
                 const response = await fetch('/api/config/remove-directory', {
                     method: 'POST',
@@ -435,183 +481,278 @@
                     body: JSON.stringify({ path: path, keep_index: document.getElementById('keep-index').checked })
                 });
                 
-                if (response.ok) {
-                    try { clearInterval(window.jobInterval); } catch {}
-                    location.reload();
-                } else {
-                    const data = await response.json();
-                    showMessage('error', '移除失败: ' + (data.detail || '未知错误'));
-                }
+                const data = await response.json();
+                if (!response.ok || !data.success) throw new Error(data.detail || '未确认目录已移除');
+                showMessage('success', '已移除目录 ' + path);
             } catch (e) {
-                showMessage('error', '请求失败: ' + e.message);
+                showMessage('error', '移除失败: ' + e.message);
+            } finally {
+                removingDirectories.delete(path);
+                cardsNeedRefresh = true;
+                refreshJobs();
             }
         }
-        function openImportPicker() {
-            const input = document.getElementById('import-files');
-            input.value = '';
-            input.click();
+        // Starlette 每个 multipart 请求最多接收 1000 个文件。
+        const UPLOAD_BATCH_SIZE = 1000;
+        async function uploadBooks(event) {
+            const selected = Array.from(event.target.files || []);
+            if (!selected.length) return;
+            const files = selected.filter(file => /\.(epub|mobi|azw3|fb2|txt|pdf)$/i.test(file.name));
+            if (!files.length) {
+                showMessage('warn', '未选择支持的电子书文件');
+                return;
+            }
+            const sanitize = document.getElementById('sanitize-name').checked;
+            const errors = [];
+            let jobs = 0;
+            for (let i = 0; i < files.length; i += UPLOAD_BATCH_SIZE) {
+                const batch = files.slice(i, i + UPLOAD_BATCH_SIZE);
+                const fd = new FormData();
+                for (const file of batch) fd.append('files', file);
+                if (sanitize) fd.append('sanitize', '1');
+                try {
+                    const resp = await fetch('/api/import/upload-books', { method: 'POST', body: fd });
+                    const data = await resp.json();
+                    if (!resp.ok || data.success === false || !Array.isArray(data.jobs) || !data.jobs.length) {
+                        throw new Error(data.detail || data.errors?.join('；') || '未确认任务已提交');
+                    }
+                    jobs += data.jobs.length;
+                    if (Array.isArray(data.errors)) errors.push(...data.errors);
+                    refreshJobs();
+                } catch (e) {
+                    const remaining = files.length - i - batch.length;
+                    errors.push(e.message);
+                    if (remaining) errors.push('剩余 ' + remaining + ' 本尚未提交');
+                    break;
+                }
+            }
+            if (errors.length) {
+                showMessage(jobs ? 'warn' : 'error', '已确认提交 ' + jobs + ' 本，导入失败：' + errors.join('；'));
+            } else {
+                showMessage('success', '已提交 ' + jobs + ' 本书的导入任务，进度见任务列表');
+            }
         }
-        document.getElementById('import-files').addEventListener('change', async (e) => {
-            const files = Array.from(e.target.files || []);
-            if (!files.length) return;
-            const fd = new FormData();
-            const exts = ['.epub','.mobi','.azw3','.fb2','.txt','.pdf'];
-            for (const f of files) {
-                const name = f.name.toLowerCase();
-                if (exts.some(e => name.endsWith(e))) fd.append('files', f);
-            }
-            if (document.getElementById('sanitize-name') && document.getElementById('sanitize-name').checked) {
-                fd.append('sanitize', '1');
-            }
-            if ([...fd.entries()].length === 0) { showMessage('warn', '未选择 .epub/.mobi/.azw3/.fb2/.txt/.pdf 文件'); return; }
-            try {
-                const resp = await fetch('/api/import/upload-books', { method: 'POST', body: fd });
-                const data = await resp.json();
-                if (resp.ok) {
-                    const jobs = (data.jobs || []).length;
-                    showMessage('success', '已提交导入任务 ' + jobs + ' 本书籍，稍后将在下方任务列表中显示进度');
-                    refreshJobs();
-                } else {
-                    showMessage('error', '导入失败: ' + (data.detail || '未知错误'));
-                }
-            } catch (e) {
-                showMessage('error', '请求失败: ' + e.message);
-            }
-        });
-        document.getElementById('import-dir').addEventListener('change', async (e) => {
-            const files = Array.from(e.target.files || []);
-            if (!files.length) return;
-            const fd = new FormData();
-            const exts = ['.epub','.mobi','.azw3','.fb2','.txt','.pdf'];
-            for (const f of files) {
-                const name = f.name.toLowerCase();
-                if (exts.some(e => name.endsWith(e))) fd.append('files', f);
-            }
-            if (document.getElementById('sanitize-name') && document.getElementById('sanitize-name').checked) {
-                fd.append('sanitize', '1');
-            }
-            if ([...fd.entries()].length === 0) { showMessage('warn', '目录中未检测到支持的电子书文件'); return; }
-            try {
-                const resp = await fetch('/api/import/upload-books', { method: 'POST', body: fd });
-                const data = await resp.json();
-                if (resp.ok) {
-                    const jobs = (data.jobs || []).length;
-                    showMessage('success', '已提交导入任务 ' + jobs + ' 本书籍，稍后将在下方任务列表中显示进度');
-                    refreshJobs();
-                } else {
-                    showMessage('error', '导入失败: ' + (data.detail || '未知错误'));
-                }
-            } catch (e) {
-                showMessage('error', '请求失败: ' + e.message);
-            }
-        });
+        document.getElementById('import-files').addEventListener('change', uploadBooks);
+        document.getElementById('import-dir').addEventListener('change', uploadBooks);
+        let scanning = false;
         async function scanConfigImport() {
+            if (scanning) return;
+            scanning = true;
             try {
-                const sanitize = document.getElementById('sanitize-name') ? document.getElementById('sanitize-name').checked : false;
-                const resp = await fetch('/api/import/scan-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sanitize }) });
+                const resp = await fetch('/api/import/scan-config', { method: 'POST' });
                 const data = await resp.json();
-                if (resp.ok) {
-                    const list = document.getElementById('job-list');
-                    const added = (data.added || []).length;
-                    list.innerHTML = `<div class="job-item">已扫描到 ${added} 本书籍</div>`;
-                    setTimeout(() => { try { clearInterval(window.jobInterval); } catch {}; location.reload(); }, 800);
+                if (resp.ok && data.success !== false && Array.isArray(data.added)) {
+                    const added = data.added.length;
+                    const errors = Array.isArray(data.errors) ? data.errors : [];
+                    showMessage(errors.length ? (added ? 'warn' : 'error') : 'success',
+                        `已扫描到 ${added} 本书籍` + (errors.length ? '，扫描失败：' + errors.join('；') : ''));
+                    // 磁盘上最后一本书被移走时，扫描数量为零也要清空旧卡片。
+                    cardsNeedRefresh = true;
+                    refreshJobs();
                 } else {
                     showMessage('error', '扫描失败: ' + (data.detail || '未知错误'));
                 }
             } catch (e) {
                 showMessage('error', '请求失败: ' + e.message);
+            } finally {
+                scanning = false;
             }
         }
 
-        async function refreshJobs() {
-            try {
-                const resp = await fetch('/api/import/jobs');
-                const data = await resp.json();
-                const list = document.getElementById('job-list');
-                list.innerHTML = '';
-                const jobs = (data.jobs || []);
-                const queued = jobs.filter(j => (j.status || '') === 'queued').length;
-                const running = jobs.filter(j => !!j.running).length;
-                const done = jobs.filter(j => (j.status || '') === 'done').length;
-                const err = jobs.filter(j => (j.status || '') === 'error').length;
-                const skipped = jobs.filter(j => (j.status || '') === 'skipped').length;
-                const activeCount = running || queued;
-                const actionLabel = (!running && queued > 0) ? '正在排队导入' : '正在导入';
-                let summary = `${actionLabel} ${activeCount} 本（排队 ${queued} ）；成功 ${done} 本，失败 ${err} 本` + (skipped ? `，已存在（跳过） ${skipped} 本` : '');
-                if (queued > 0) {
-                    summary += '；队列较多时，请耐心等待，浏览器无需保持在前台';
+        const retrying = new Set();
+        let cardsNeedRefresh = false;
+        let polling = null;
+        let pollAgain = false;
+
+        function renderJobs(jobs) {
+            const list = document.getElementById('job-list');
+            list.innerHTML = '';
+            const summary = document.createElement('div');
+            summary.className = 'job-item';
+            list.appendChild(summary);
+            const counts = { queued: 0, running: 0, done: 0, error: 0, skipped: 0 };
+            const labels = { queued: '排队中', running: '导入中', done: '已完成', error: '失败', skipped: '已跳过' };
+            for (const job of jobs) {
+                const status = job.running ? 'running' : job.status;
+                if (status in counts) counts[status]++;
+                const div = document.createElement('div');
+                div.className = 'job-item';
+                const name = job.display_name || (job.file || '').split(/[\\/]/).pop();
+                const badge = document.createElement('span');
+                badge.className = 'status';
+                badge.textContent = labels[status] || '未知';
+                div.append(badge, name + (job.error ? ' - ' + job.error : ''));
+                if (job.id && (job.can_retry ?? (status === 'error'))) {
+                    const button = document.createElement('button');
+                    button.style.marginLeft = '8px';
+                    button.textContent = '重试';
+                    button.disabled = retrying.has(job.id);
+                    button.addEventListener('click', () => {
+                        button.disabled = true;
+                        retryImportJob(job.id);
+                    });
+                    div.appendChild(button);
                 }
-                list.innerHTML += `<div class="job-item">${summary}</div>`;
-                if (!jobs.length) { list.innerHTML += '<div class="job-item">暂无任务</div>'; }
-                for (const j of jobs) {
-                    const div = document.createElement('div');
-                    div.className = 'job-item';
-                    const status = (j.running ? 'running' : (j.status || 'unknown'));
-                    const name = j.display_name ? j.display_name : (j.file ? ('' + j.file).split(/[\\/]/).pop() : '');
-                    let html = `<span class="status">${status}</span>${name}` + (j.error ? ` - ${j.error}` : '');
-                    if (status === 'error' && j.id) {
-                        html += ` <button style="margin-left:8px" onclick="retryImportJob('${j.id}')">重试</button>`;
-                    }
-                    div.innerHTML = html;
-                    list.appendChild(div);
-                }
-                if (activeCount > 0) {
-                    window._hasImportActive = true;
-                }
-                const prevActive = typeof window._lastImportActiveCount === 'number' ? window._lastImportActiveCount : activeCount;
-                window._lastImportActiveCount = activeCount;
-                if (window._hasImportActive && prevActive > 0 && activeCount === 0 && done > 0 && !window._importAutoReloadTriggered) {
-                    window._importAutoReloadTriggered = true;
-                    setTimeout(() => {
-                        try { clearInterval(window.jobInterval); } catch {}
-                        location.reload();
-                    }, 1000);
-                }
-            } catch {}
+                list.appendChild(div);
+            }
+            const { queued, running, done, error, skipped } = counts;
+            summary.textContent = jobs.length
+                ? `正在导入 ${running} 本，排队 ${queued} 本，成功 ${done} 本，失败 ${error} 本，已跳过 ${skipped} 本`
+                : '暂无任务';
         }
-        window.jobInterval = setInterval(refreshJobs, JOB_POLL_INTERVAL_MS);
-        refreshJobs();
+
+        // 只替换书籍卡片及目录标签，保留尚未提交的设置、上传请求和正在查看的消息。
+        async function refreshBookCards(poll) {
+            const resp = await fetch('/', { cache: 'no-store', signal: window.AbortSignal?.timeout?.(30000) });
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            const html = await resp.text();
+            if (polling !== poll || cardsNeedRefresh) return;
+            const page = new DOMParser().parseFromString(html, 'text/html');
+            const next = page.getElementById('book-cards');
+            if (!next) throw new Error('未找到书籍列表');
+            const cards = document.getElementById('book-cards');
+            const key = box => JSON.stringify([box.dataset.progressKey || [box.dataset.dir, box.dataset.id], box.dataset.revision]);
+            const selected = new Set(Array.from(cards.querySelectorAll('.book-select:checked'), key));
+            next.querySelectorAll('.book-select').forEach(box => { box.checked = selected.has(key(box)); });
+            cards.replaceWith(next);
+            const directories = page.getElementById('dir-list');
+            if (directories) document.getElementById('dir-list').replaceWith(directories);
+            updateProgressBars();
+            window.ReadingPosition?.refreshShelf();
+        }
+
+        async function refreshJobs() {
+            if (window.jobInterval == null) return;
+            if (polling) {
+                pollAgain = true;
+                return;
+            }
+            const poll = {};
+            polling = poll;
+            const warning = document.getElementById('job-warning');
+            const errors = [];
+            try {
+                try {
+                    const resp = await fetch('/api/import/jobs', { cache: 'no-store', signal: window.AbortSignal?.timeout?.(15000) });
+                    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                    const data = await resp.json();
+                    if (polling !== poll || pollAgain) return;
+                    if (!Array.isArray(data.jobs)) throw new Error('任务列表格式错误');
+                    renderJobs(data.jobs);
+                    // 已登记的新书应立即可读，不等其他排队中的任务全部结束。
+                    const revision = Number(document.getElementById('book-cards').dataset.libraryRevision);
+                    if (Number.isInteger(data.library_revision) && revision !== data.library_revision) cardsNeedRefresh = true;
+                } catch (e) {
+                    errors.push('任务列表 ' + e.message);
+                }
+                // 任务列表暂时不可用时，仍需核对刚执行的目录、扫描、删除或恢复操作。
+                if (polling !== poll || pollAgain) return;
+                if (cardsNeedRefresh) {
+                    cardsNeedRefresh = false;
+                    try {
+                        await refreshBookCards(poll);
+                    } catch (e) {
+                        if (polling !== poll) return;
+                        cardsNeedRefresh = true;
+                        errors.push('书架 ' + e.message);
+                    }
+                }
+                if (polling === poll) warning.textContent = errors.length ? '更新失败，将自动重试：' + errors.join('；') : '';
+            } finally {
+                if (polling === poll) {
+                    polling = null;
+                    if (pollAgain) {
+                        pollAgain = false;
+                        refreshJobs();
+                    }
+                }
+            }
+        }
+        function startJobPolling() {
+            window.jobInterval = setInterval(() => { if (!polling) refreshJobs(); }, JOB_POLL_INTERVAL_MS);
+            refreshJobs();
+        }
+        startJobPolling();
+        window.addEventListener('pagehide', () => {
+            clearInterval(window.jobInterval);
+            window.jobInterval = null;
+            polling = null;
+            pollAgain = false;
+            ++trashReadRevision;
+        });
+        window.addEventListener('pageshow', event => {
+            if (!event.persisted) return;
+            cardsNeedRefresh = true;
+            startJobPolling();
+            if (document.getElementById('trash-section').style.display === 'block') loadTrash();
+        });
 
         async function retryImportJob(jobId) {
+            if (retrying.has(jobId)) return;
+            retrying.add(jobId);
             try {
                 const resp = await fetch('/api/import/retry?job_id=' + encodeURIComponent(jobId), { method: 'POST' });
                 const data = await resp.json();
                 if (resp.ok && data && data.success) {
                     showMessage('success', '已重新提交导入任务');
-                    refreshJobs();
                 } else {
                     showMessage('error', '重试失败: ' + (data.detail || data.message || '未知错误'));
                 }
             } catch (e) {
                 showMessage('error', '请求失败: ' + e.message);
+            } finally {
+                retrying.delete(jobId);
+                refreshJobs();
+            }
+        }
+
+        let trashBusy = false;
+        let trashReadRevision = 0;
+        let trashSnapshot = null;
+
+        async function updateTrash(endpoint, payload, onSuccess, snapshot = null) {
+            if (trashBusy) return;
+            trashBusy = true;
+            ++trashReadRevision;
+            try {
+                const query = snapshot ? '?revision=' + encodeURIComponent(snapshot) : '';
+                const resp = await fetch('/api/books/' + endpoint + query, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await resp.json();
+                if (!resp.ok) throw new Error(data.detail || 'HTTP ' + resp.status);
+                onSuccess(data);
+            } catch (e) {
+                showMessage('error', '操作未完成：' + e.message);
+            } finally {
+                trashBusy = false;
+                // 部分失败或响应丢失时也要重新核对实际状态。
+                if (endpoint !== 'trash/clear') {
+                    cardsNeedRefresh = true;
+                    refreshJobs();
+                }
+                if (document.getElementById('trash-section').style.display !== 'none') await loadTrash();
             }
         }
 
         async function deleteSelected() {
+            if (trashBusy) return;
             const books = Array.from(document.querySelectorAll('.book-select'))
                 .filter(el => el.checked)
                 .map(el => ({
                     id: el.getAttribute('data-id'),
-                    directory: el.getAttribute('data-dir') || ''
+                    directory: el.getAttribute('data-dir') || '',
+                    revision: el.getAttribute('data-revision') || undefined
                 }));
             if (!books.length) { showMessage('warn', '请先选择要删除的书籍'); return; }
             if (!confirm('确定将所选书籍移入备份区吗？')) return;
-            try {
-                const resp = await fetch('/api/books/delete', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ books })
-                });
-                const data = await resp.json();
-                if (resp.ok) {
-                    try { clearInterval(window.jobInterval); } catch {}
-                    location.reload();
-                } else {
-                    showMessage('error', '删除失败: ' + (data.detail || '未知错误'));
-                }
-            } catch (e) {
-                showMessage('error', '请求失败: ' + e.message);
-            }
+            return updateTrash('delete', { books }, data => {
+                const removed = data.removed.length;
+                const errors = data.errors || [];
+                showMessage(errors.length ? 'warn' : 'success',
+                    '已移入备份区 ' + removed + ' 本' + (errors.length ? '，未移入：' + errors.join('；') : ''));
+            });
         }
         function toggleTrash() {
             const sec = document.getElementById('trash-section');
@@ -620,12 +761,19 @@
             if (v) loadTrash();
         }
         async function loadTrash() {
+            const revision = ++trashReadRevision;
+            const warning = document.getElementById('trash-warning');
             try {
-                const resp = await fetch('/api/books/trash');
+                const resp = await fetch('/api/books/trash', { cache: 'no-store' });
                 const data = await resp.json();
+                if (revision !== trashReadRevision) return;
+                if (!resp.ok) throw new Error(data.detail || 'HTTP ' + resp.status);
+                if (!Array.isArray(data.items) || !data.revision) throw new Error('备份列表格式错误');
+                trashSnapshot = data.revision;
+                warning.textContent = '';
                 const list = document.getElementById('trash-list');
                 list.innerHTML = '';
-                const items = data.items || [];
+                const items = data.items;
                 if (!items.length) { list.innerHTML = '<div class="job-item">备份区为空</div>'; return; }
                 for (const it of items) {
                     const div = document.createElement('div');
@@ -635,46 +783,31 @@
                     const btn = document.createElement('button');
                     btn.style.marginLeft = '8px';
                     btn.textContent = '恢复';
-                    btn.addEventListener('click', () => restoreTrash(it.key || it.id));
+                    btn.addEventListener('click', () => restoreTrash(it.key || it.id, data.revision));
                     div.appendChild(label);
                     div.appendChild(btn);
                     list.appendChild(div);
                 }
-            } catch {}
-        }
-        async function restoreTrash(id) {
-            try {
-                const resp = await fetch('/api/books/trash/restore', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id })
-                });
-                const data = await resp.json();
-                if (resp.ok) {
-                    loadTrash();
-                    try { clearInterval(window.jobInterval); } catch {}
-                    location.reload();
-                } else {
-                    showMessage('error', '恢复失败: ' + (data.detail || '未知错误'));
-                }
             } catch (e) {
-                showMessage('error', '请求失败: ' + e.message);
+                if (revision === trashReadRevision) {
+                    trashSnapshot = null;
+                    warning.textContent = '备份列表更新失败：' + e.message;
+                }
             }
+        }
+        async function restoreTrash(id, snapshot = trashSnapshot) {
+            if (!snapshot || snapshot !== trashSnapshot) return showMessage('warn', '请先刷新备份列表');
+            return updateTrash('trash/restore', { id }, data => {
+                showMessage('success', '已恢复到 ' + (data.id || '原书库'));
+            }, snapshot);
         }
         async function clearTrash() {
-            if (!confirm('确定清空备份区吗？')) return;
-            try {
-                const resp = await fetch('/api/books/trash/clear', { method: 'POST' });
-                if (resp.ok) {
-                    loadTrash();
-                } else {
-                    const data = await resp.json();
-                    showMessage('error', '清空失败: ' + (data.detail || '未知错误'));
-                }
-            } catch (e) {
-                showMessage('error', '请求失败: ' + e.message);
-            }
+            if (!trashSnapshot) return showMessage('warn', '请等待备份列表加载成功后再清空');
+            if (trashBusy || !confirm('确定永久删除备份区中的全部书籍吗？清空后无法恢复。')) return;
+            return updateTrash('trash/clear', {}, () => showMessage('success', '备份区已清空'), trashSnapshot);
         }
 
-        (function() {
+        function updateProgressBars() {
             const fills = document.querySelectorAll('.progress-fill[data-progress]');
             fills.forEach(el => {
                 const v = parseFloat(el.getAttribute('data-progress') || '0');
@@ -682,12 +815,9 @@
                     el.style.width = v + '%';
                 }
             });
-        })();
+        }
+        updateProgressBars();
 
-        window.addEventListener('beforeunload', () => {
-            try { clearInterval(window.jobInterval); } catch {}
-        });
-        
         // 已移除文本路径添加目录入口，改为资源管理器选择
     </script>
 </body>

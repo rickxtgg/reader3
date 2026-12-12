@@ -1,0 +1,216 @@
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const source = readFileSync(path.join(__dirname, '../static/js/reading-position.js'), 'utf8');
+const reader = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
+
+function page(storage, shelf, chapter = 1, restore = true) {
+  const events = {};
+  const main = {
+    dataset: { progressKey: shelf + '|one', currentHref: 'chapter#2.xhtml', chapterIndex: String(chapter) },
+    scrollHeight: 600, clientHeight: 200, scrollTop: 0,
+    addEventListener(type, fn) { events[type] = fn; },
+  };
+  const links = [];
+  const context = {
+    URL, location: { hash: '' },
+    document: { querySelectorAll: () => links },
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+    },
+    addEventListener(type, fn) { events[type] = fn; },
+    setTimeout(fn) { events.timer = fn; return 1; },
+    clearTimeout() { delete events.timer; },
+  };
+  context.window = context;
+  vm.runInNewContext(source, context);
+  const key = context.ReadingPosition.watch(main, restore);
+  return { events, main, links, key, context, refresh: context.ReadingPosition.refreshShelf };
+}
+
+function link(shelf) {
+  return {
+    dataset: { bookId: 'one', progressKey: shelf + '|one', chapters: '2' },
+    href: 'http://localhost/read/one?dir=' + encodeURIComponent(shelf),
+  };
+}
+
+test('resume links are ready before cover images load and refreshed on browser back', () => {
+  const library = readFileSync(path.join(__dirname, '../templates/library.html'), 'utf8');
+  const p = page(new Map(), 'shelf');
+  let count = 0;
+  p.context.ReadingPosition.refreshShelf = () => count++;
+  vm.runInNewContext(library.slice(library.indexOf('if (window.ReadingPosition)'),
+    library.indexOf('const JOB_POLL_INTERVAL_MS')), p.context);
+  assert.equal(count, 1);
+  p.events.pageshow({ persisted: false });
+  assert.equal(count, 1);
+  p.events.pageshow({ persisted: true });
+  assert.equal(count, 2);
+  p.events.storage({ key: 'reader3_scroll_shelf' });
+  assert.equal(count, 3);
+});
+
+test('pagehide flushes only a pending scroll and the shelf resumes the right copy', () => {
+  const storage = new Map();
+  const a = page(storage, 'a & b');
+  const b = page(storage, 'other');
+  a.main.scrollTop = 200;
+  a.events.scroll();
+  a.events.pagehide();
+  assert.equal(a.events.timer, undefined);
+  const saved = JSON.parse(storage.get(a.key));
+  assert.equal(saved.scroll, 0.5);
+  assert.equal(saved.chapter, 1);
+  b.events.pagehide();
+  assert.equal(storage.has(b.key), false);
+  const first = link('a & b'), other = link('other');
+  a.links.push(first, other);
+  a.refresh();
+  assert.equal(first.hidden, false);
+  assert.equal(other.hidden, true);
+  assert.deepEqual(Object.fromEntries(new URL(first.href).searchParams), {
+    dir: 'a & b', resume_chapter: '1', resume_href: 'chapter#2.xhtml',
+  });
+});
+
+test('restore follows the chapter file but never overrides a fragment, early movement or explicit target', () => {
+  const storage = new Map();
+  const a = page(storage, 'shelf', 0);
+  storage.set(a.key, JSON.stringify({ chapter: 1, href: 'chapter#2.xhtml', scroll: 0.75 }));
+  a.events.load();
+  assert.equal(a.main.scrollTop, 300);
+  for (const mode of ['anchor', 'moved', 'explicit', 'changed']) {
+    const p = page(storage, 'shelf', 1, mode !== 'explicit');
+    if (mode === 'anchor') p.context.location.hash = '#note';
+    if (mode === 'moved') p.events.scroll();
+    if (mode === 'changed') p.main.dataset.currentHref = 'other.xhtml';
+    if (mode === 'changed') p.context.ReadingPosition.watch(p.main, true);
+    p.events.load?.();
+    assert.equal(p.main.scrollTop, 0, mode);
+  }
+});
+
+test('book fragments win over matching reader controls on arrival and repeated clicks', () => {
+  const p = page(new Map(), 'shelf', 0, false);
+  const clicks = [];
+  const scrolls = [];
+  const host = {};
+  const note = { id: 'sidebar', scrollIntoView() { scrolls.push('id'); } };
+  const named = { name: 'main', scrollIntoView() { scrolls.push('name'); } };
+  const content = {
+    contains: element => element === note || element === named,
+    querySelectorAll: () => [note, named],
+  };
+  const context = p.context;
+  context.document.getElementById = id => id === 'book-content' ? content : host;
+  context.document.addEventListener = (type, fn) => { if (type === 'click') clicks.push(fn); };
+  context.setTimeout = fn => fn();
+  context.location.hash = '#%73idebar';
+  context.ReadingPosition.watch(p.main, false);
+  p.events.pageshow({ persisted: false });
+  assert.deepEqual(scrolls, ['id']);
+  p.events.pageshow({ persisted: true });
+  context.location.hash = '#main';
+  p.events.hashchange();
+  const link = { getAttribute: () => '#main', hash: '#main' };
+  const target = { closest: () => link };
+  for (const click of clicks) {
+    click({ target, button: 0, ctrlKey: true });
+    click({ target, button: 0 });
+  }
+  assert.deepEqual(scrolls, ['id', 'name', 'name']);
+  context.document.getElementById = id => id === 'book-content' ? content : note;
+  context.location.hash = '#sidebar';
+  p.events.hashchange();
+  assert.equal(scrolls.length, 3);
+});
+
+test('a delayed pagehide from a previous tab cannot rewind the newer reading position', () => {
+  const storage = new Map();
+  const old = page(storage, 'shelf', 0);
+  const current = page(storage, 'shelf', 1);
+  let time = 100;
+  old.context.Date = current.context.Date = { now: () => time };
+  old.main.scrollTop = 220;
+  old.events.scroll();
+  time = 200;
+  current.main.scrollTop = 140;
+  current.events.scroll();
+  current.events.pagehide();
+  time = 300;
+  old.events.pagehide();
+  assert.equal(JSON.parse(storage.get(old.key)).chapter, 1);
+  assert.equal(JSON.parse(storage.get(old.key)).scroll, 0.35);
+});
+
+test('restoring scroll does not write back a stale location or suppress later user movement', () => {
+  const storage = new Map();
+  const p = page(storage, 'shelf');
+  storage.set(p.key, JSON.stringify({ chapter: 1, scroll: 0.4 }));
+  p.events.load();
+  p.events.scroll();
+  assert.equal(p.events.timer, undefined);
+  p.main.scrollTop = 240;
+  p.events.scroll();
+  // A resize while the tab is hidden must not change the last observed position.
+  p.main.scrollHeight = 1000;
+  p.events.pagehide();
+  assert.equal(JSON.parse(storage.get(p.key)).scroll, 0.6);
+});
+
+test('legacy positions migrate only on an unambiguous shelf and malformed values are ignored', () => {
+  const storage = new Map([['reader3_one', '{"chapter":1,"scroll":0.5}']]);
+  const p = page(storage, 'first');
+  p.links.push(link('first'), link('second'));
+  p.refresh();
+  assert.ok(p.links.every(item => item.hidden));
+  p.links.pop();
+  p.refresh();
+  assert.equal(p.links[0].hidden, false);
+  p.events.load();
+  assert.equal(p.main.scrollTop, 200);
+  storage.clear();
+  for (const value of ['bad', '{"chapter":0,"scroll":2}', '{"chapter":-1,"scroll":0.2}']) {
+    storage.set(p.key, value);
+    p.refresh();
+    assert.equal(p.links[0].hidden, true);
+  }
+});
+
+test('a new import never receives a legacy position for another book with the same name', () => {
+  const storage = new Map([['reader3_one', '{"chapter":1,"scroll":0.8}']]);
+  const view = page(storage, 'shelf');
+  const fresh = link('shelf');
+  fresh.dataset.legacyProgress = '0';
+  view.links.push(fresh);
+  view.refresh();
+  assert.equal(fresh.hidden, true);
+  assert.equal(storage.size, 1);
+});
+
+test('an outdated paragraph does not report success or stay queued for the next attempt', () => {
+  const messages = [];
+  const paragraphs = [];
+  const context = {
+    document: { getElementById: () => ({ querySelectorAll: () => [{ querySelectorAll: () => [] }] }) },
+    shouldSkipElement: () => false, extractTextFromElement: () => 'paragraph', cleanTextForTTS: s => s,
+    ttsParagraphs: paragraphs, ttsCurrentIndex: 0, pendingResumeParagraph: 3,
+    updateTTSStatus() {}, updateTTSProgress() {}, highlightParagraph() {},
+    showMessage(type) { messages.push(type); },
+  };
+  context.window = context;
+  vm.runInNewContext(reader.slice(reader.indexOf('function initTTSParagraphs('),
+    reader.indexOf('function updateSelectionVisuals(')), context);
+  context.initTTSParagraphs(false);
+  assert.deepEqual(messages, ['warn']);
+  assert.equal(context.pendingResumeParagraph, null);
+  context.pendingResumeParagraph = 0;
+  context.initTTSParagraphs(false);
+  assert.deepEqual(messages, ['warn', 'success']);
+  assert.equal(paragraphs.length, 1);
+});

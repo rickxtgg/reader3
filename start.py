@@ -8,20 +8,21 @@ Reader3 一键启动脚本
 
 import os
 import sys
-import json
-import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from book_index_utils import add_book_to_index as shared_add_book_to_index
-from book_index_utils import clean_path
+from book_index_utils import clean_path, file_lock, file_version, fit_import_stem, read_book_index
 from book_index_utils import load_books_index as shared_load_books_index
 from book_index_utils import save_books_index as shared_save_books_index
-from reader3 import process_epub as core_process_epub, save_to_json as core_save_to_json
+from reader3 import process_epub as core_process_epub
+from reader3 import _extract_epub, cli_source_key, publish_epub, source_digest
 
 # 书籍索引文件
 BOOKS_INDEX_FILE = "books_index.json"
 SCRIPT_DIR = Path(__file__).parent.resolve()
+CONVERTIBLE_EXTS = (".azw3", ".mobi", ".pdf", ".txt")
 
 
 def load_books_index() -> list:
@@ -33,7 +34,8 @@ def save_books_index(books: list):
 
 
 def add_book_to_index(book_id: str, directory: str, title: str = ""):
-    shared_add_book_to_index(SCRIPT_DIR / BOOKS_INDEX_FILE, book_id, directory, title)
+    shared_add_book_to_index(SCRIPT_DIR / BOOKS_INDEX_FILE, book_id, directory, title,
+                             dedupe_by_directory=True)
 
 
 def process_epub(epub_path: str) -> bool:
@@ -54,38 +56,73 @@ def process_epub(epub_path: str) -> bool:
     epub_name = os.path.splitext(os.path.basename(epub_path))[0]
     output_dir = SCRIPT_DIR / f"{epub_name}_data"
     try:
-        book_obj = core_process_epub(epub_path, str(output_dir))
-        core_save_to_json(book_obj, str(output_dir))
+        core_process_epub(epub_path, str(output_dir), cli_source=epub_path)
     except Exception as e:
-        staging = str(output_dir) + ".__new"
-        if os.path.isdir(staging):
-            shutil.rmtree(staging, ignore_errors=True)
         print(f"❌ 处理 EPUB 时出错: {e}")
         return False
     
-    # 读取书籍标题
-    title = epub_name
-    index_file = output_dir / "index.json"
-    if index_file.exists():
-        try:
-            with open(index_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                title = data.get("title", epub_name)
-        except Exception:
-            pass
-    
-    # 更新书籍索引
-    book_id = f"{epub_name}_data"
-    add_book_to_index(book_id, str(SCRIPT_DIR), title)
+    return _register_publication(output_dir, epub_name)
+
+
+def _register_publication(output_dir: Path, epub_name: str) -> bool:
+    # 发布后书籍可能已被删除或替换。与服务端同序加锁，再登记磁盘上的版本。
+    try:
+        with file_lock(SCRIPT_DIR / BOOKS_INDEX_FILE), file_lock(SCRIPT_DIR / ".reader3-import"):
+            if not (output_dir / "book.json").is_file():
+                print(f"❌ 书籍已被移动或删除，未加入书架: {output_dir}")
+                return False
+            index = read_book_index(output_dir / "index.json")
+            title = index["title"] or epub_name
+            add_book_to_index(output_dir.name, str(SCRIPT_DIR), title)
+    except (ValueError, OSError) as e:
+        print(f"❌ 书籍已保存到 {output_dir}，更新书籍索引失败: {e}")
+        return False
     print(f"✅ 已添加到书籍索引: {title}")
     
     return True
 
 
-def convert_to_epub(src_path: str) -> str:
+def _conversion_target(src: Path) -> Path:
+    """优先复用归属明确的产物。旧文件来源不明时保留原件扩展名来区分。"""
+    available = None
+    key = cli_source_key(str(src))
+    for stem in (src.stem, src.name):
+        target = src.with_name(fit_import_stem(stem) + ".converted.epub")
+        folder = SCRIPT_DIR / (target.stem + "_data")
+        if target.is_symlink() or folder.is_symlink():
+            continue
+        if not folder.exists() or (folder.is_dir() and not any(folder.iterdir())):
+            if not target.exists() and available is None:
+                available = target
+            continue
+        if not (folder / "book.json").is_file():
+            continue
+        try:
+            index = read_book_index(folder / "index.json")
+        except (ValueError, OSError):
+            continue
+        previous = index.get("source_file")
+        if not isinstance(previous, str) or os.path.normcase(os.path.basename(previous)) != os.path.normcase(target.name):
+            continue
+        if "cli_source_key" in index:
+            if index["cli_source_key"] != key:
+                continue
+            if not target.exists():
+                return target
+        elif any(src.with_suffix(ext) != src and src.with_suffix(ext).exists() for ext in CONVERTIBLE_EXTS):
+            # 旧版没有原件标记，同名的不同格式不能推断归属。
+            continue
+        if target.is_file() and index.get("source_sha256") == source_digest(str(target)):
+            return target
+    if available is None:
+        raise ValueError("已有转换文件或输出目录来源不明，请更换原件文件名后再导入")
+    return available
+
+
+def convert_to_epub(src_path: str, *, publish: bool = False) -> str:
     """
     将 azw3/mobi/pdf/txt 等格式转换为 epub，依赖 Calibre 的 ebook-convert。
-    返回生成的 epub 路径，失败则返回空字符串。
+    返回生成的 epub 路径，失败则返回空字符串。publish 同时发布阅读器目录。
     """
     src_path = clean_path(src_path)
     src = Path(src_path)
@@ -93,25 +130,51 @@ def convert_to_epub(src_path: str) -> str:
         print(f"❌ 文件不存在: {src_path}")
         return ""
 
-    target = src.with_suffix(".converted.epub")
-    cmd = ["ebook-convert", str(src), str(target)]
-    print(f"🔄 正在转换为 EPUB: {' '.join(cmd)}")
+    print(f"🔄 正在转换为 EPUB: {src}")
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.stdout:
-            print(result.stdout)
-        if result.stderr:
-            print(result.stderr)
-        if result.returncode != 0:
-            print(f"❌ 转换失败，返回码: {result.returncode}")
-            return ""
-        if not target.exists():
-            print("❌ 转换后未找到 EPUB 文件")
-            return ""
+        original = file_version(src)
+        # 输出先写入空目录，转换失败时保留上一次的文件，也不会误把它当本次的结果。
+        with tempfile.TemporaryDirectory(dir=src.parent, prefix=".reader3-convert-") as work:
+            pending = Path(work) / "book.epub"
+            cmd = ["ebook-convert", str(src), str(pending)]
+            try:
+                result = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+            except FileNotFoundError:
+                print("❌ 未找到 ebook-convert，请安装 Calibre 或将其加入环境变量。")
+                return ""
+            if result.stdout:
+                print(result.stdout)
+            if result.stderr:
+                print(result.stderr)
+            if result.returncode != 0:
+                print(f"❌ 转换失败，返回码: {result.returncode}")
+                return ""
+            if not pending.is_file():
+                print("❌ 转换后未找到 EPUB 文件")
+                return ""
+            with file_lock(SCRIPT_DIR / ".reader3-import"):
+                target = _conversion_target(src)
+                before = file_version(target) if target.exists() else None
+
+            def commit():
+                if file_version(src) != original:
+                    raise ValueError("转换期间原文件发生变化，请待文件保存完成后重试")
+                current = file_version(target) if os.path.lexists(target) else None
+                if before != current:
+                    raise ValueError("转换期间目标文件发生变化，已保留原文件")
+                os.replace(pending, target)
+
+            if publish:
+                folder = SCRIPT_DIR / (target.stem + "_data")
+                with publish_epub(str(pending), str(folder), source_file=target.name, cli_source=src_path):
+                    commit()
+            else:
+                # Calibre 返回成功也可能只写了容器，单独转换时也要验证正文。
+                _extract_epub(str(pending), str(Path(work) / "check"))
+                with file_lock(SCRIPT_DIR / ".reader3-import"):
+                    commit()
         print(f"✅ 转换完成: {target}")
         return str(target)
-    except FileNotFoundError:
-        print("❌ 未找到 ebook-convert，请安装 Calibre 或将其加入环境变量。")
     except Exception as e:
         print(f"❌ 转换时出错: {e}")
     return ""
@@ -131,12 +194,12 @@ def process_book_file(file_path: str) -> bool:
     if lower.endswith(".epub"):
         return process_epub(file_path)
 
-    convertible_exts = (".azw3", ".mobi", ".pdf", ".txt")
-    if lower.endswith(convertible_exts):
-        converted = convert_to_epub(file_path)
+    if lower.endswith(CONVERTIBLE_EXTS):
+        converted = convert_to_epub(file_path, publish=True)
         if not converted:
             return False
-        return process_epub(converted)
+        epub_name = Path(converted).stem
+        return _register_publication(SCRIPT_DIR / f"{epub_name}_data", epub_name)
 
     print(f"❌ 不支持的格式: {file_path}")
     print("目前支持：epub/azw3/mobi/pdf/txt（非 epub 需依赖 Calibre ebook-convert）")
@@ -145,7 +208,11 @@ def process_book_file(file_path: str) -> bool:
 
 def list_books():
     """列出所有已处理的书籍"""
-    books = load_books_index()
+    try:
+        books = load_books_index()
+    except (ValueError, OSError) as e:
+        print(f"❌ 无法读取书籍索引: {e}")
+        return
     
     if not books:
         print("\n📚 书库为空，请先处理一些 EPUB 文件")

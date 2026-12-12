@@ -3,6 +3,7 @@ EPUB 阅读器 Web 服务
 """
 
 import os
+import copy
 import json
 import asyncio
 import tempfile
@@ -11,38 +12,45 @@ import uuid
 import shutil
 import subprocess
 import concurrent.futures
+from concurrent.futures.process import BrokenProcessPool
+import filecmp
 import hashlib
 import time
 import base64
 import ctypes
 import threading
 import mimetypes
+import math
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from shutil import which
-from urllib.parse import quote, urlparse
+from stat import S_ISREG
+from urllib.parse import quote, unquote, urlencode, urlparse
 
 import httpx
 import uvicorn
+from bs4 import BeautifulSoup
 from fastapi import FastAPI, Request, HTTPException, Query, UploadFile, File, Form, Body
 from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse, StreamingResponse, Response
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 
 from book_index_utils import add_book_to_index as shared_add_book_to_index
-from book_index_utils import clean_path
+from book_index_utils import book_entry_key as _book_seen_key, split_book_entries
+from book_index_utils import clean_path, file_lock, file_version, fit_import_stem, read_book_index, write_json_atomic
 from book_index_utils import load_books_index as shared_load_books_index
 from book_index_utils import norm_path as shared_norm_path
 from book_index_utils import save_books_index as shared_save_books_index
-from reader3 import Book, _lookup_image, chapter_title_from_toc, process_epub, save_to_json
+from reader3 import PARSER_REVISION, Book, OutputConflictError, _lookup_image, chapter_title_from_toc, process_epub, source_digest
 
 app = FastAPI()
-templates = Jinja2Templates(directory="templates")
+APP_DIR = Path(__file__).resolve().parent
+templates = Jinja2Templates(directory=APP_DIR / "templates")
 
 # 提供静态资源服务
-app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
 
 """
 模块结构:
@@ -120,211 +128,413 @@ DEFAULT_CONFIG = {
     "reading_progress": {},
     "reading_progress_save_interval": 3.0,
     "import_jobs_max": 500,
+    "cache": {"max_books": 10},
 }
 
 
-def _merge_config_defaults(config: dict) -> dict:
-    """将默认值合并到已加载的配置中，确保所有必需字段存在"""
-    for key, value in DEFAULT_CONFIG.items():
+def _merge_config_defaults(config: dict, defaults: dict = DEFAULT_CONFIG) -> dict:
+    """递归补齐旧配置缺失的字段，各份配置独立持有默认值。"""
+    for key, value in defaults.items():
         if key not in config:
-            config[key] = value
-    if "tts" not in config:
-        config["tts"] = DEFAULT_CONFIG["tts"]
-    else:
-        tts = config["tts"]
-        if "saved_refs" not in tts:
-            tts["saved_refs"] = []
-        if "preload_count" not in tts:
-            tts["preload_count"] = -1
-        if "indextts" not in tts:
-            tts["indextts"] = DEFAULT_CONFIG["tts"]["indextts"]
-        else:
-            for k, v in DEFAULT_CONFIG["tts"]["indextts"].items():
-                if k not in tts["indextts"]:
-                    tts["indextts"][k] = v
-    if "reading_progress" not in config:
-        config["reading_progress"] = {}
+            config[key] = copy.deepcopy(value)
+        elif isinstance(value, dict) and isinstance(config[key], dict):
+            _merge_config_defaults(config[key], value)
+        elif isinstance(value, (dict, list)) and not isinstance(config[key], type(value)):
+            config[key] = copy.deepcopy(value)
+    return config
+
+
+_config_lock = threading.RLock()
+
+
+def _read_config(path: Path) -> dict:
+    with path.open(encoding="utf-8") as f:
+        config = json.load(f)
+    if not isinstance(config, dict):
+        raise ValueError(f"配置格式错误: {path}")
     return config
 
 
 def load_config() -> dict:
-    """加载配置文件；若不存在则创建默认配置文件"""
-    if os.path.exists(CONFIG_FILE):
+    """优先读取主配置，只有主配置和备份都不存在时才创建默认配置。"""
+    path = Path(CONFIG_FILE)
+    backup = Path(str(path) + ".bak")
+    with _config_lock, file_lock(path):
         try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                config = json.load(f)
-            return _merge_config_defaults(config)
-        except Exception as e:
-            print(f"加载配置失败: {CONFIG_FILE}, 错误: {e}")
-            bak_path = CONFIG_FILE + ".bak"
-            if os.path.exists(bak_path):
-                try:
-                    with open(bak_path, "r", encoding="utf-8") as f:
-                        config = json.load(f)
-                    config = _merge_config_defaults(config)
-                    print(f"已从备份恢复配置: {bak_path}")
-                    try:
-                        with open(CONFIG_FILE, "w", encoding="utf-8") as wf:
-                            json.dump(config, wf, ensure_ascii=False, indent=4)
-                    except Exception as ew:
-                        print(f"将备份配置写回 {CONFIG_FILE} 失败: {ew}")
-                    return config
-                except Exception as eb:
-                    print(f"读取配置备份失败: {bak_path}, 错误: {eb}")
+            return _merge_config_defaults(_read_config(path))
+        except FileNotFoundError:
+            if not backup.exists():
+                config = copy.deepcopy(DEFAULT_CONFIG)
+                write_json_atomic(backup, config)
+                write_json_atomic(path, config)
+                return config
+        except ValueError:
+            if not backup.exists():
+                raise
+        config = _merge_config_defaults(_read_config(backup))
+        write_json_atomic(path, config)
+        return config
+
+
+def _config_signature():
     try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=4)
+        stat = os.stat(CONFIG_FILE)
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+def _activate_config(snapshot: dict) -> None:
+    global CONFIG, _config_version, BOOK_CACHE_MAX, READING_PROGRESS_SAVE_INTERVAL, IMPORT_JOBS_MAX
+    try:
+        interval = float(snapshot["reading_progress_save_interval"])
+        if not 0 <= interval <= threading.TIMEOUT_MAX:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        interval = DEFAULT_CONFIG["reading_progress_save_interval"]
+    snapshot["reading_progress_save_interval"] = interval
+    for section, key, fallback in ((snapshot, "import_jobs_max", 500), (snapshot["cache"], "max_books", 10)):
         try:
-            shutil.copy2(CONFIG_FILE, CONFIG_FILE + ".bak")
-        except Exception as e:
-            print(f"创建配置备份失败: {CONFIG_FILE}.bak, 错误: {e}")
-    except Exception as e:
-        print(f"创建默认配置失败: {CONFIG_FILE}, 错误: {e}")
-    return DEFAULT_CONFIG.copy()
+            section[key] = max(0, int(section[key]))
+        except (TypeError, ValueError, OverflowError):
+            section[key] = fallback
+    BOOK_CACHE_MAX = snapshot["cache"]["max_books"]
+    READING_PROGRESS_SAVE_INTERVAL = interval
+    IMPORT_JOBS_MAX = snapshot["import_jobs_max"]
+    CONFIG = snapshot
+    _config_version = _config_signature()
 
 
-def save_config(config: dict):
-    """保存配置文件"""
-    try:
-        if os.path.exists(CONFIG_FILE):
-            try:
-                shutil.copy2(CONFIG_FILE, CONFIG_FILE + ".bak")
-            except Exception as e:
-                print(f"备份配置文件失败: {CONFIG_FILE} -> {CONFIG_FILE}.bak, 错误: {e}")
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(config, f, ensure_ascii=False, indent=4)
-    except Exception as e:
-        print(f"保存配置失败: {CONFIG_FILE}, 错误: {e}")
+def _merge_pending_progress(snapshot: dict) -> None:
+    # 本进程的旧定时任务不能覆盖其他进程稍后保存的同一本书。
+    progress = snapshot["reading_progress"]
+    for key, pending in _pending_progress.items():
+        saved = progress.get(key)
+        timestamp = saved.get("updated_at", 0) if isinstance(saved, dict) else 0
+        if not isinstance(timestamp, (int, float)) or timestamp <= pending["updated_at"]:
+            progress[key] = pending
 
 
-CONFIG = load_config()
+def _current_config() -> dict:
+    """另一个服务替换配置后按需重读，同时保留本机未刷盘的进度。"""
+    with _config_lock:
+        if _config_signature() != _config_version:
+            with file_lock(CONFIG_FILE):
+                snapshot = load_config()
+                _merge_pending_progress(snapshot)
+                _activate_config(snapshot)
+        return CONFIG
 
-BOOK_CACHE_MAX = 10
-try:
-    cache_cfg = CONFIG.get("cache", {})
-    BOOK_CACHE_MAX = int(cache_cfg.get("max_books", BOOK_CACHE_MAX))
-except Exception:
-    BOOK_CACHE_MAX = 10
 
-READING_PROGRESS_SAVE_INTERVAL = 3.0
-IMPORT_JOBS_MAX = 500
-try:
-    READING_PROGRESS_SAVE_INTERVAL = float(CONFIG.get("reading_progress_save_interval", READING_PROGRESS_SAVE_INTERVAL))
-    IMPORT_JOBS_MAX = int(CONFIG.get("import_jobs_max", IMPORT_JOBS_MAX))
-except Exception:
-    READING_PROGRESS_SAVE_INTERVAL = 3.0
-    IMPORT_JOBS_MAX = 500
+@contextmanager
+def _edit_config():
+    """在同一把文件锁下读取、修改及提交，失败时保留未提交的进度。"""
+    global _last_reading_progress_save, _progress_timer
+    path = Path(CONFIG_FILE)
+    with _config_lock, file_lock(path):
+        previous = load_config()
+        snapshot = copy.deepcopy(previous)
+        yield snapshot
+        # 配置和进度共用一个文件。已有写入时一并提交，尤其是切换到立即保存时。
+        _merge_pending_progress(snapshot)
+        if snapshot != previous:
+            write_json_atomic(Path(str(path) + ".bak"), previous)
+            write_json_atomic(path, snapshot)
+        _activate_config(snapshot)
+        if _pending_progress:
+            _pending_progress.clear()
+            _last_reading_progress_save = time.time()
+            if _progress_timer is not None:
+                _progress_timer.cancel()
+                _progress_timer = None
+
+
+def _save_config_changes(changes: dict) -> None:
+    with _edit_config() as snapshot:
+        for key, value in changes.items():
+            if isinstance(value, dict) and isinstance(snapshot.get(key), dict):
+                snapshot[key].update(value)
+            else:
+                snapshot[key] = value
+
+
+with file_lock(CONFIG_FILE):
+    _activate_config(load_config())
 
 _last_reading_progress_save = 0.0
-_progress_dirty = False
+_pending_progress: Dict[str, dict] = {}
 _progress_timer: Optional[threading.Timer] = None
-_progress_lock = threading.Lock()
 
 
 def flush_reading_progress() -> None:
     """把尚未落盘的朗读进度写进配置。重复调用是安全的。"""
-    global _last_reading_progress_save, _progress_dirty, _progress_timer
-    with _progress_lock:
-        timer = _progress_timer
-        _progress_timer = None
-        if timer is not None:
-            timer.cancel()
-        if not _progress_dirty:
-            return
-        save_config(CONFIG)
-        _last_reading_progress_save = time.time()
-        _progress_dirty = False
+    with _config_lock:
+        if _pending_progress:
+            with _edit_config():
+                pass
 
 
-def _schedule_progress_flush() -> None:
+def _schedule_progress_flush(*, retry: bool = False) -> None:
     global _progress_timer
     if _progress_timer is not None:
         return
-    delay = READING_PROGRESS_SAVE_INTERVAL if READING_PROGRESS_SAVE_INTERVAL > 0 else 0.1
-    timer = threading.Timer(max(delay, 0.1), flush_reading_progress)
+
+    def save():
+        global _progress_timer
+        with _config_lock:
+            if _progress_timer is not timer:
+                return
+            _progress_timer = None
+            try:
+                flush_reading_progress()
+            except (OSError, ValueError) as exc:
+                print(f"后台保存朗读进度失败，将重试: {exc}")
+                _schedule_progress_flush(retry=True)
+
+    interval = READING_PROGRESS_SAVE_INTERVAL
+    elapsed = max(0, time.time() - _last_reading_progress_save)
+    delay = max(1, min(interval, 60)) if retry else max(0.1, interval - elapsed)
+    timer = threading.Timer(delay, save)
     timer.daemon = True
     _progress_timer = timer
     timer.start()
 
 # 书籍索引文件（由 start.py 维护）
 BOOKS_INDEX_FILE = "books_index.json"
+_library_lock = threading.RLock()
 
 
 def load_books_index() -> List[dict]:
-    return shared_load_books_index(BOOKS_INDEX_FILE)
+    with _library_lock:
+        return shared_load_books_index(BOOKS_INDEX_FILE)
 
 def save_books_index(entries: List[dict]) -> None:
     shared_save_books_index(BOOKS_INDEX_FILE, entries)
 
 
+def _rollback_books_index(entries: List[dict], *, had_index: bool = True) -> None:
+    """持有索引锁时撤销本次写入，避免把尚未提交的记录写进 .bak。"""
+    path = Path(BOOKS_INDEX_FILE)
+    if not had_index:
+        path.unlink(missing_ok=True)
+        return
+    try:
+        write_json_atomic(path, entries)
+    except OSError:
+        # 磁盘写满时仍可移回 save_books_index 留下的旧索引。
+        os.replace(str(path) + ".bak", path)
+
+
+def _books_index_for_listing() -> List[dict]:
+    try:
+        entries = load_books_index()
+    except (OSError, ValueError) as exc:
+        print(f"书籍索引不可用，继续扫描配置的目录: {exc}")
+        return []
+    # 索引中一条损坏的记录不应遮住其余书籍，也不在读取时改写用户数据。
+    visible = []
+    for entry in entries:
+        book_id = entry.get("id")
+        directory = _directory_path(entry.get("directory", "."))
+        if directory and _valid_folder_name(book_id):
+            visible.append({**entry, "directory": directory})
+    return visible
+
+
+def _disk_book_id(book_id: str, base_dir: str) -> str:
+    """Windows 同一路径可有多种拼写，页面和进度沿用磁盘的实际目录名。"""
+    if os.name == "nt" and base_dir:
+        try:
+            name = os.path.basename(os.path.realpath(os.path.join(base_dir, book_id), strict=True))
+            if os.path.normcase(name) == os.path.normcase(book_id):
+                return name
+        except (OSError, ValueError):
+            pass
+    return book_id
+
+
 def _cache_key(book_id: str, base_dir: str) -> str:
-    return _normp(base_dir) + "|" + os.path.basename(book_id or "")
+    return _normp(base_dir) + "|" + os.path.normcase(os.path.basename(book_id or ""))
 
 
-def _progress_storage_key(book_id: str, directory: Optional[str] = None) -> str:
+def _progress_storage_key(book_id: str, directory: Optional[str] = None,
+                          index: Optional[dict] = None, entry: Optional[dict] = None) -> str:
     safe_id = os.path.basename(book_id or "")
-    if directory:
-        return _normp(directory) + "|" + safe_id
-    return safe_id
+    if not directory:
+        return safe_id
+    if index is None:
+        index = load_book_index(directory, safe_id) or {}
+    token = index.get("progress_id")
+    if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token):
+        token = ""
+    # 恢复重名书时目录会变。仅使用本次恢复所登记的原名，不根据后缀猜测原名。
+    if entry is None and re.search(r"_restored(?:_\d+)?_data$", safe_id):
+        target = _book_seen_key(safe_id, directory)
+        entry = next((row for row in _books_index_for_listing()
+                      if _book_seen_key(row["id"], row["directory"]) == target), None)
+    origin = (entry or {}).get("progress_origin")
+    if (isinstance(origin, dict) and origin.get("progress_id") == token
+            and _valid_folder_name(origin.get("id"))):
+        safe_id = origin["id"]
+    return _normp(directory) + "|" + safe_id + ("|" + token if token else "")
 
 
-def _read_progress_record(progress: object) -> Optional[Dict[str, int]]:
+def _progress_index(value: object) -> int:
+    index = int(str(value))
+    if index < 0:
+        raise ValueError("进度不能为负数")
+    return index
+
+
+def _resolve_progress_chapter(book: Book, index: int, href: Optional[str]) -> Optional[int]:
+    """换版后只接受仍匹配的章节或唯一可定位的文件，旧进度仅检查范围。"""
+    if 0 <= index < len(book.spine) and (not href or book.spine[index].href == href):
+        return index
+    if href:
+        matches = [i for i, chapter in enumerate(book.spine) if chapter.href == href]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def _read_progress_record(progress: object, book: Optional[Book] = None) -> Optional[Dict[str, int]]:
     if not isinstance(progress, dict):
         return None
     try:
-        return {
-            "chapter_index": int(progress.get("chapter_index", 0)),
-            "paragraph_index": int(progress.get("paragraph_index", 0)),
-        }
-    except Exception:
+        chapter = _progress_index(progress["chapter_index"])
+        paragraph = _progress_index(progress.get("paragraph_index", 0))
+    except (KeyError, ValueError):
         return None
+    if book is not None:
+        chapter = _resolve_progress_chapter(book, chapter, progress.get("chapter_href"))
+        if chapter is None:
+            return None
+    return {"chapter_index": chapter, "paragraph_index": paragraph}
 
 
-def get_reading_progress(book_id: str, directory: Optional[str] = None) -> Optional[Dict[str, int]]:
+def _stored_progress(book_id: str, directory: Optional[str], key: str) -> Optional[dict]:
     store = CONFIG.get("reading_progress", {})
+    if key in store:
+        return store[key]
+    if directory and key != _normp(directory) + "|" + book_id:
+        return None
+    safe_id = os.path.basename(book_id)
+    legacy = store.get(safe_id, store.get(book_id))
+    if directory and legacy:
+        # 旧记录没有目录，书库有同名副本时无法判定归属。
+        if any(_normp(base) != _normp(directory) and (Path(base) / safe_id / "book.json").is_file()
+               for base in get_book_directories()):
+            return None
+    return legacy
+
+
+def _progress_directories(book_id: str, directory: Optional[str]) -> List[str]:
+    """指定目录时按原目录定位。旧客户端没有传目录时不替它在多个副本中做选择。"""
+    if not _valid_folder_name(book_id):
+        raise HTTPException(400, detail="书籍 ID 无效")
+    if directory is not None and directory != "":
+        cleaned = _directory_path(directory)
+        if not cleaned:
+            raise HTTPException(400, detail="书籍目录无效")
+        return [cleaned]
+    return [base for base in get_book_directories() if (Path(base) / book_id / "book.json").is_file()]
+
+
+def get_reading_progress(book_id: str, directory: Optional[str] = None,
+                         progress_key: Optional[str] = None) -> Optional[Dict[str, int]]:
+    matches = _progress_directories(book_id, directory)
+    if len(matches) > 1:
+        return None
+    directory = matches[0] if matches else None
     if directory:
-        found = _read_progress_record(store.get(_progress_storage_key(book_id, directory)))
-        if found:
-            return found
-    return _read_progress_record(store.get(os.path.basename(book_id or ""))) or _read_progress_record(store.get(book_id))
+        book_id = _disk_book_id(book_id, directory)
+    key = _progress_storage_key(book_id, directory)
+    if progress_key is not None and progress_key != key:
+        return None
+    record = _stored_progress(book_id, directory, key)
+    if not isinstance(record, dict) or not record:
+        return None
+    book = load_book_cached(book_id, directory, fallback=False)
+    if book is None and record.get("chapter_href"):
+        return None
+    return _read_progress_record(record, book)
 
 
-def set_reading_progress(book_id: str, chapter_index: int, paragraph_index: int, directory: Optional[str] = None) -> None:
-    global _last_reading_progress_save, _progress_dirty
+def set_reading_progress(book_id: str, chapter_index: int, paragraph_index: int,
+                         directory: Optional[str] = None, chapter_href: Optional[str] = None,
+                         *, storage_key: Optional[str] = None) -> None:
     if not book_id:
         return
-    with _progress_lock:
-        CONFIG.setdefault("reading_progress", {})[_progress_storage_key(book_id, directory)] = {
+    key = storage_key or _progress_storage_key(book_id, directory)
+    with _config_lock:
+        now = time.time()
+        record = {
             "chapter_index": int(chapter_index),
             "paragraph_index": int(paragraph_index),
+            "updated_at": now,
         }
-        now = time.time()
+        if chapter_href:
+            record["chapter_href"] = chapter_href
+        CONFIG.setdefault("reading_progress", {})[key] = record
+        _pending_progress[key] = record
         interval = READING_PROGRESS_SAVE_INTERVAL
         if interval <= 0 or _last_reading_progress_save <= 0 or now - _last_reading_progress_save >= interval:
-            save_config(CONFIG)
-            _last_reading_progress_save = now
-            _progress_dirty = False
+            flush_reading_progress()
             return
-        _progress_dirty = True
         _schedule_progress_flush()
 
 def _normp(p: str) -> str:
     return shared_norm_path(p)
 
-def add_to_books_index(book_id: str, directory: str, title: str = ""):
-    shared_add_book_to_index(
-        BOOKS_INDEX_FILE,
-        book_id,
-        directory,
-        title,
-        dedupe_by_directory=True,
-        prepend=True,
-    )
+def add_to_books_index(book_id: str, directory: str, title: str = "", *, extra_fields: Optional[dict] = None):
+    with _library_lock:
+        shared_add_book_to_index(
+            BOOKS_INDEX_FILE,
+            book_id,
+            directory,
+            title,
+            dedupe_by_directory=True,
+            prepend=True,
+            extra_fields=extra_fields,
+        )
 
 SUPPORTED_EXTS = [".epub", ".mobi", ".azw3", ".fb2", ".txt", ".pdf"]
 IMPORT_MAX_WORKERS = 3
-EXECUTOR = concurrent.futures.ProcessPoolExecutor(max_workers=IMPORT_MAX_WORKERS)
+EXECUTOR: Optional[concurrent.futures.ProcessPoolExecutor] = None
 IMPORT_JOBS: Dict[str, Dict[str, Any]] = {}
+_jobs_lock = threading.RLock()
+
+
+def _file_revision(path) -> str:
+    """向页面传递可比对的版本，核实操作对象仍是页面上看到的文件。"""
+    try:
+        version = file_version(path)
+    except OSError:
+        return "missing"
+    return hashlib.blake2b(repr(version).encode("ascii"), digest_size=16).hexdigest()
+
+
+def _shelf_revision() -> int:
+    """轮询只比较版本是否相同。索引由 CLI 或其他服务进程原子替换时也能发现。"""
+    # 仅扫描得到的书可能从未登记。移入备份区时只有回收站索引会变化。
+    # 进度也保存在配置中，只比较目录，避免每次保存进度都重新加载书架。
+    directories = _configured_book_directories(_current_config())
+    state = json.dumps([_file_revision(BOOKS_INDEX_FILE), _file_revision(TRASH_INDEX), directories]).encode("utf-8")
+    # 保持浏览器可精确表示的整数，避免轮询中反复误判为变更。
+    return int.from_bytes(hashlib.blake2b(state, digest_size=6).digest(), "big")
+
+
+def _submit_import(path: str, base_dir: str, sanitize: bool):
+    global EXECUTOR
+    if EXECUTOR is None:
+        EXECUTOR = concurrent.futures.ProcessPoolExecutor(max_workers=IMPORT_MAX_WORKERS)
+    try:
+        return EXECUTOR.submit(_job_worker, path, base_dir, sanitize)
+    except BrokenProcessPool:
+        # submit 已拒绝新任务，旧任务的结果仍由各自的回调处理，避免重复发布。
+        EXECUTOR.shutdown(wait=False)
+        EXECUTOR = concurrent.futures.ProcessPoolExecutor(max_workers=IMPORT_MAX_WORKERS)
+        return EXECUTOR.submit(_job_worker, path, base_dir, sanitize)
 
 def _find_ebook_convert() -> Optional[str]:
     cands = [
@@ -346,32 +556,41 @@ def _sanitize_dir_name(name: str) -> str:
 
 
 def _process_epub_to_out_dir(epub_path: str, out_dir: str) -> Dict[str, Any]:
-    try:
-        book_obj = process_epub(epub_path, out_dir)
-        save_to_json(book_obj, out_dir)
-    except Exception:
-        staging = out_dir + ".__new"
-        if os.path.isdir(staging):
-            shutil.rmtree(staging, ignore_errors=True)
-        raise
+    # 单本接口与 CLI 共用来源核对和发布规则，避免一个入口覆盖另一个入口的同名原件。
+    folder = Path(out_dir)
+    with file_lock(folder.parent / ".reader3-import"):
+        try:
+            book_obj = process_epub(epub_path, out_dir, cli_source=epub_path)
+        except OutputConflictError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+        publication = file_version(folder / "book.json")
     return {
         "book": book_obj,
         "out_dir": out_dir,
         "book_id": os.path.basename(out_dir),
         "base_dir": os.path.dirname(out_dir),
         "title": book_obj.metadata.title,
+        "_publication": publication,
     }
 
 
 def _import_source_names(input_path: str) -> set:
-    """同一文件可能以原名或 .converted.epub 被记录。"""
+    """兼容旧版上传时清洗的名称，以及由 Calibre 生成的文件名。"""
     base = os.path.basename(input_path or "")
-    names = {base}
     root, ext = os.path.splitext(base)
-    if ext.lower() != ".epub":
-        names.add(root + ".converted.epub")
     if base.lower().endswith(".converted.epub"):
-        names.add(base[: -len(".converted.epub")])
+        root, ext = base[:-len(".converted.epub")], ".converted.epub"
+    stems = {root, _sanitize_dir_name(root)}
+    names = {stem + ext for stem in stems if stem}
+    if ext.lower() == ".converted.epub":
+        # CLI 可能使用 sample.converted.epub 或 sample.txt.converted.epub。
+        # 这些只是候选来源，原件与转换件必须再核对正文和图片。
+        names.update(root + suffix for suffix in SUPPORTED_EXTS if suffix != ".epub")
+        if Path(root).suffix.lower() in SUPPORTED_EXTS:
+            names.add(root)
+    elif ext.lower() != ".epub":
+        names.update(stem + ".converted.epub" for stem in stems if stem)
+        names.update(fit_import_stem(stem) + ".converted.epub" for stem in (root, base) if stem)
     return {name.lower() for name in names if name}
 
 
@@ -400,143 +619,234 @@ def _read_book_source_file(book_dir: str) -> str:
     return ""
 
 
-def _find_imported_dir(base_dir: str, input_path: str) -> Optional[str]:
-    """按源文件名查找已经导入的书，避免改名后再次导入变成第二本。"""
-    names = _import_source_names(input_path)
-    if not names or not os.path.isdir(base_dir):
+def _matching_source_index(book_dir: Path, names: set, converted_name: str = "") -> Optional[dict]:
+    index = load_book_index(str(book_dir.parent), book_dir.name)
+    if not index:
         return None
-    try:
-        children = os.listdir(base_dir)
-    except Exception:
+    recorded = index.get("source_file") or _read_book_source_file(str(book_dir))
+    if not isinstance(recorded, str) or not recorded:
         return None
-    for item in children:
-        if not item.endswith("_data"):
-            continue
-        full = os.path.join(base_dir, item)
-        if not os.path.isdir(full) or not os.path.exists(os.path.join(full, "book.json")):
-            continue
-        src = os.path.basename(_read_book_source_file(full)).lower()
-        if src and src in names:
-            return full
+    recorded = os.path.basename(recorded)
+    # 长转换文件名只保留一段原名与摘要，需要从已登记原件正向生成名称。
+    if (recorded.lower() in names or (converted_name and not recorded.lower().endswith(".epub")
+                                      and converted_name in _import_source_names(recorded))):
+        index["source_file"] = recorded
+        return index
     return None
 
 
-def _job_worker(input_path: str, base_dir: str, sanitize: bool = False) -> Dict[str, Any]:
-    ext = os.path.splitext(input_path)[1].lower()
-    epub_path = input_path
-    base_name = os.path.basename(os.path.splitext(input_path)[0])
-    out_dir_base = _sanitize_dir_name(base_name) if sanitize else base_name
-    if ext != ".epub":
-        conv = _find_ebook_convert()
-        if not conv:
-            return {"status": "error", "error": "缺少ebook-convert，无法转换", "file": input_path}
-        dest_epub = os.path.splitext(input_path)[0] + ".converted.epub"
-        last_conv_error: Optional[Exception] = None
-        for i in range(2):
-            try:
-                subprocess.run([conv, input_path, dest_epub], check=True)
-                epub_path = dest_epub
-                last_conv_error = None
-                break
-            except Exception as e:
-                last_conv_error = e
-                if i < 1:
-                    try:
-                        time.sleep(1.0 * (i + 1))
-                    except Exception:
-                        pass
-        if last_conv_error is not None:
-            return {"status": "error", "error": str(last_conv_error), "file": input_path}
+def _can_reuse_import(folder: Path, index: dict, digest: str) -> bool:
+    # 源文件摘要无法证明转换产物仍可用。仅对摘要、解析版本都匹配的候选项读取正文。
+    if index.get("source_sha256") != digest or index.get("parser_revision") != PARSER_REVISION:
+        return False
     try:
-        os.makedirs(base_dir, exist_ok=True)
-    except Exception:
-        pass
-    existing = _find_imported_dir(base_dir, input_path)
-    if not existing and epub_path != input_path:
-        existing = _find_imported_dir(base_dir, epub_path)
-    if existing:
-        return {
-            "status": "skipped",
-            "file": input_path,
-            "out_dir": existing,
-            "book_id": os.path.basename(existing),
-            "base_dir": os.path.dirname(existing),
-            "title": "",
-        }
-    out_dir = os.path.join(base_dir, out_dir_base + "_data")
-    if os.path.isdir(out_dir) and os.path.exists(os.path.join(out_dir, "book.json")):
-        return {"status": "skipped", "file": input_path, "out_dir": out_dir}
-    last_proc_error: Optional[Exception] = None
-    for i in range(2):
-        try:
-            result = _process_epub_to_out_dir(epub_path, out_dir)
-            skipped_existing = False
+        with (folder / "book.json").open(encoding="utf-8") as src:
+            previous = Book.from_dict(json.load(src))
+        if (not previous.spine or len(previous.spine) != index["chapters"]
+                or previous.metadata.title != index["title"]):
+            return False
+        # 图片章节的纯文本可以为空。HTML 空白或图片零字节时，重新解析原件再判断。
+        if any(not ch.content or ch.content.isspace() for ch in previous.spine):
+            return False
+        for path in set(previous.images.values()):
+            image = (folder / path).stat()
+            if not S_ISREG(image.st_mode) or not image.st_size:
+                return False
+        return True
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return False
+
+
+def _same_imported_book(folder: Path, staging: Path, book: Book, source: Path) -> bool:
+    """来源或解析版本无法直接对照时，以实际解析结果核对旧书。"""
+    try:
+        with (folder / "book.json").open(encoding="utf-8") as f:
+            previous = Book.from_dict(json.load(f))
+        index = read_book_index(folder / "index.json")
+        if len(previous.spine) != index["chapters"] or previous.metadata.title != index["title"]:
+            return False
+        if (previous.spine != book.spine or previous.toc != book.toc
+                or previous.images != book.images or previous.cover_image != book.cover_image):
+            return False
+        # 先导入原件或先导入转换件，均按原件格式处理 Calibre 随机生成的 UUID 和封面。
+        extension = source.suffix.lower()
+        previous_source = index.get("source_file") or previous.source_file
+        if source.name.lower().endswith(".converted.epub") and isinstance(previous_source, str):
+            original_ext = Path(previous_source).suffix.lower()
+            if original_ext in SUPPORTED_EXTS:
+                extension = original_ext
+        if extension != ".epub" and previous.metadata.identifiers != book.metadata.identifiers:
+            old_ids = previous.metadata.identifiers
+            new_ids = book.metadata.identifiers
+            if len(old_ids) != 1 or len(new_ids) != 1:
+                return False
+            if uuid.UUID(old_ids[0]).version != 4 or uuid.UUID(new_ids[0]).version != 4:
+                return False
+            previous.metadata.identifiers = new_ids
+        if previous.metadata != book.metadata:
+            return False
+        for image in (staging / "images").iterdir():
+            old_image = folder / "images" / image.name
+            if extension == ".txt" and image.name == "cover_image.jpg":
+                cover = old_image.stat()
+                if S_ISREG(cover.st_mode) and cover.st_size and image.stat().st_size:
+                    continue
+            if not filecmp.cmp(image, old_image, shallow=False):
+                return False
+        return True
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return False
+
+
+def _job_worker(input_path: str, base_dir: str, sanitize: bool = False) -> Dict[str, Any]:
+    source = Path(input_path)
+    library = Path(base_dir)
+    names = _import_source_names(input_path)
+    converted_name = source.name.lower() if source.name.lower().endswith(".converted.epub") else ""
+    file_stem = fit_import_stem((_sanitize_dir_name(source.stem) if sanitize else source.stem) or "book")
+
+    def result(status: str, folder: Path, title: str, publication: tuple) -> dict:
+        return {"status": status, "file": input_path, "out_dir": str(folder),
+                "book_id": folder.name, "base_dir": base_dir, "title": title, "_publication": publication}
+
+    def verify_input():
+        if file_version(source) != original:
+            raise ValueError("导入期间原文件发生变化，请待文件保存完成后重试")
+
+    seen_versions = {}
+
+    def candidates():
+        # 解析期间其他进程也能发布书籍。复查时仅重读新增或变更过的候选索引。
+        for folder in library.glob("*_data"):
             try:
-                book_obj = result.get("book")
-                title = ""
-                if book_obj is not None:
-                    title = getattr(getattr(book_obj, "metadata", None), "title", "") or ""
-                title = title or base_name
-                safe_title = _sanitize_dir_name(title) if title else out_dir_base
-                if not safe_title:
-                    safe_title = out_dir_base or "book"
-                final_dir_name = safe_title + "_data"
-                final_out_dir = os.path.join(base_dir, final_dir_name)
-                if final_out_dir != out_dir and not os.path.exists(final_out_dir):
+                publication = file_version(folder / "book.json")
+            except OSError:
+                continue
+            if seen_versions.get(folder) == publication:
+                continue
+            seen_versions[folder] = publication
+            index = _matching_source_index(folder, names, converted_name)
+            if not index:
+                continue
+            previous = index["source_file"].lower()
+            recorded_digest = index.get("source_sha256")
+            conversion_pair = (
+                source.suffix.lower() != ".epub" and previous.endswith(".converted.epub")
+                or converted_name and not previous.endswith(".epub")
+            )
+            if not recorded_digest or recorded_digest == digest or conversion_pair:
+                yield folder, index, publication
+
+    try:
+        library.mkdir(parents=True, exist_ok=True)
+        original = file_version(source)
+        digest = source_digest(input_path)
+        legacy_candidates = []
+        for folder, index, publication in candidates():
+            if _can_reuse_import(folder, index, digest):
+                verify_input()
+                return result("skipped", folder, index["title"], publication)
+            legacy_candidates.append((folder, publication))
+
+        with tempfile.TemporaryDirectory(dir=library, prefix=".reader3-import-") as work:
+            epub_path = source
+            if source.suffix.lower() != ".epub":
+                converter = _find_ebook_convert()
+                if not converter:
+                    raise RuntimeError("缺少ebook-convert，无法转换")
+                epub_path = Path(work) / (fit_import_stem(source.stem) + ".converted.epub")
+                for attempt in range(2):
                     try:
-                        os.rename(out_dir, final_out_dir)
-                        result["out_dir"] = final_out_dir
-                        result["book_id"] = final_dir_name
-                        result["base_dir"] = base_dir
-                        result["title"] = title
-                    except Exception:
-                        pass
-                elif final_out_dir != out_dir and os.path.isdir(final_out_dir):
-                    existing_src = os.path.basename(_read_book_source_file(final_out_dir)).lower()
-                    new_names = _import_source_names(input_path) | _import_source_names(epub_path)
-                    if existing_src and existing_src in new_names:
-                        shutil.rmtree(out_dir, ignore_errors=True)
-                        result["out_dir"] = final_out_dir
-                        result["book_id"] = final_dir_name
-                        result["base_dir"] = base_dir
-                        result["title"] = title
-                        skipped_existing = True
-            except Exception:
-                pass
-            return {
-                "status": "skipped" if skipped_existing else "done",
-                "file": input_path,
-                "out_dir": result["out_dir"],
-                "book_id": result["book_id"],
-                "base_dir": result["base_dir"],
-                "title": result["title"],
-            }
-        except Exception as e:
-            last_proc_error = e
-            if i < 1:
+                        # 重试仅使用本次转换生成的文件，避免上一次的半成品被误登记。
+                        if attempt:
+                            epub_path.unlink(missing_ok=True)
+                        subprocess.run([converter, str(source), str(epub_path)], check=True)
+                        if not epub_path.is_file() or not epub_path.stat().st_size:
+                            raise OSError("转换后未生成有效的 EPUB 文件")
+                        break
+                    except (OSError, subprocess.CalledProcessError):
+                        if attempt:
+                            raise
+                        time.sleep(1)
+            staging = Path(work) / "book"
+            for attempt in range(2):
                 try:
-                    time.sleep(1.0 * (i + 1))
+                    book = process_epub(str(epub_path), str(staging),
+                                        source_file=source.name, source_sha256=digest)
+                    break
                 except Exception:
-                    pass
-    return {"status": "error", "error": str(last_proc_error) if last_proc_error else "未知错误", "file": input_path}
+                    if attempt:
+                        raise
+                    time.sleep(1)
+            title = book.metadata.title or source.stem
+            for folder, publication in legacy_candidates:
+                if _same_imported_book(folder, staging, book, source):
+                    verify_input()
+                    return result("skipped", folder, title, publication)
+
+            # 和 CLI 的目录替换共用同一把锁，避免在移走旧目录时抢占输出路径。
+            with file_lock(library / ".reader3-import"):
+                for folder, index, publication in candidates():
+                    if (_can_reuse_import(folder, index, digest)
+                            or _same_imported_book(folder, staging, book, source)):
+                        verify_input()
+                        return result("skipped", folder, title, publication)
+                title_stem = fit_import_stem(_sanitize_dir_name(title) or file_stem)
+                folder = library / (title_stem + "_data")
+                suffix = 1
+                while folder.exists():
+                    next_stem = file_stem if suffix == 1 else f"{file_stem}_{suffix}"
+                    folder = library / (next_stem + "_data")
+                    suffix += 1
+                verify_input()
+                publication = file_version(staging / "book.json")
+                staging.rename(folder)
+                return result("done", folder, title, publication)
+    except Exception as e:
+        return {"status": "error", "error": str(e), "file": input_path}
+
+
+def _register_published_book(book_id: str, base_dir: str, publication: Optional[tuple] = None) -> bool:
+    """导入结束到登记之间书籍可能已被删除或替换，登记时以磁盘上的版本为准。"""
+    library = Path(base_dir)
+    # 和删除、恢复保持相同顺序：先锁书架，再锁书籍目录。解析和转换在锁外完成。
+    with _library_lock, file_lock(BOOKS_INDEX_FILE), file_lock(library / ".reader3-import"):
+        folder = library / book_id
+        if not folder.exists():
+            return False
+        index = load_book_index(base_dir, book_id)
+        if not index or not (folder / "book.json").is_file():
+            raise ValueError(f"导入后书籍文件或索引不可用: {book_id}")
+        if publication is not None and file_version(folder / "book.json") != publication:
+            return False
+        add_to_books_index(book_id, base_dir, index["title"])
+        return True
+
 
 def _make_import_callback(job_id: str):
     """创建导入任务完成后的回调函数，处理结果更新、索引登记和临时文件清理"""
     def _cb(f):
-        job = IMPORT_JOBS.get(job_id)
-        if not job:
-            return
+        with _jobs_lock:
+            job = IMPORT_JOBS.get(job_id)
+            if not job or job.get("future") is not f:
+                return
+        # 磁盘登记可能等待其他进程释放书架锁，不阻塞任务列表和其他提交。
         try:
-            res = f.result()
-            job.update(res)
-            job["status"] = res.get("status", "done")
-            if res.get("status") == "done" and res.get("book_id"):
-                add_to_books_index(res["book_id"], res["base_dir"], res.get("title", ""))
+            res = dict(f.result())
             if res.get("status") in ("done", "skipped"):
+                registered = _register_published_book(res["book_id"], res["base_dir"], res.pop("_publication", None))
+                if not registered:
+                    if job.get("temp_input"):
+                        raise ValueError("导入后书籍已被移动、替换或删除，请确认后重试")
+                    res["status"] = "skipped"
                 _cleanup_temp_input(job)
         except Exception as e:
-            job["status"] = "error"
-            job["error"] = str(e)
+            res = {"status": "error", "error": str(e) or type(e).__name__}
+        with _jobs_lock:
+            job.update(res)
+            job.pop("future", None)
+            job["finished_at"] = time.time()
+        _compact_import_jobs()
     return _cb
 
 
@@ -544,7 +854,7 @@ def _schedule_import(path: str, base_dir: Optional[str] = None, sanitize: bool =
     job_id = str(uuid.uuid4())
     p = os.path.abspath(path)
     bd = os.path.abspath(base_dir) if base_dir else os.path.dirname(p)
-    IMPORT_JOBS[job_id] = {
+    job = {
         "id": job_id,
         "file": p,
         "display_name": display_name or os.path.basename(p),
@@ -554,10 +864,11 @@ def _schedule_import(path: str, base_dir: Optional[str] = None, sanitize: bool =
         "base_dir": bd,
         "sanitize": bool(sanitize),
     }
-    fut = EXECUTOR.submit(_job_worker, p, bd, sanitize)
-    IMPORT_JOBS[job_id]["future"] = fut
+    with _jobs_lock:
+        fut = _submit_import(p, bd, sanitize)
+        job["future"] = fut
+        IMPORT_JOBS[job_id] = job
     fut.add_done_callback(_make_import_callback(job_id))
-    _compact_import_jobs()
     return job_id
 
 
@@ -569,57 +880,77 @@ def _cleanup_temp_input(job: dict) -> None:
         orig = job.get("file")
         if orig and os.path.isfile(orig):
             os.remove(orig)
-        conv = os.path.splitext(orig or "")[0] + ".converted.epub"
-        if conv and os.path.isfile(conv):
-            os.remove(conv)
-    except Exception:
-        pass
+            Path(orig).parent.rmdir()
+    except OSError as exc:
+        print(f"清理导入临时文件失败: {exc}")
 
 
 def _retry_import_job(job_id: str) -> None:
-    job = IMPORT_JOBS.get(job_id)
-    if not job:
-        raise KeyError("job not found")
-    p = job.get("file")
-    if not p or not os.path.isfile(p):
-        raise FileNotFoundError("源文件已不存在，无法重试")
-    bd = job.get("base_dir") or (CONFIG.get("book_directories", ["."])[0] if CONFIG.get("book_directories") else ".")
-    bd = os.path.abspath(bd)
-    sanitize = bool(job.get("sanitize"))
-    job["status"] = "queued"
-    job.pop("error", None)
-    job.pop("out_dir", None)
-    job.pop("book_id", None)
-    job.pop("title", None)
-    job["created_at"] = time.time()
-    fut = EXECUTOR.submit(_job_worker, p, bd, sanitize)
-    job["future"] = fut
+    with _jobs_lock:
+        job = IMPORT_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="导入任务不存在")
+        if job["status"] not in ("error", "skipped"):
+            raise HTTPException(status_code=400, detail="仅错误或已跳过的任务可以重试")
+        p = job.get("file")
+        if not p or not os.path.isfile(p):
+            raise HTTPException(status_code=410, detail="源文件已不存在，请重新上传")
+        bd = job.get("base_dir") or _import_base_directory()
+        # 仅在提交成功后切换状态。并发重试只能有一次从失败状态进入队列。
+        fut = _submit_import(p, os.path.abspath(bd), bool(job.get("sanitize")))
+        for field in ("error", "out_dir", "book_id", "title", "finished_at"):
+            job.pop(field, None)
+        job.update(status="queued", created_at=time.time(), future=fut)
     fut.add_done_callback(_make_import_callback(job_id))
 
 
 def _compact_import_jobs() -> None:
-    if IMPORT_JOBS_MAX <= 0:
-        return
-    if len(IMPORT_JOBS) <= IMPORT_JOBS_MAX:
-        return
-    items = sorted(IMPORT_JOBS.values(), key=lambda j: j.get("created_at", 0))
-    excess = len(items) - IMPORT_JOBS_MAX
-    for job in items:
-        if excess <= 0:
-            break
-        status = str(job.get("status") or "")
-        if status in ("done", "error", "skipped"):
-            jid = job.get("id")
-            if jid and jid in IMPORT_JOBS:
-                IMPORT_JOBS.pop(jid, None)
-                excess -= 1
+    """保留最近结束的任务。仍在排队、转换或登记的任务不挤占可重试记录。"""
+    with _jobs_lock:
+        limit = IMPORT_JOBS_MAX
+        if limit <= 0 or len(IMPORT_JOBS) <= limit:
+            return
+        ended = [jid for jid, job in IMPORT_JOBS.items() if job["status"] in ("done", "error", "skipped")]
+        if len(ended) <= limit:
+            return
+        ended.sort(key=lambda jid: IMPORT_JOBS[jid].get("finished_at", 0))
+        expired = [IMPORT_JOBS.pop(jid) for jid in ended[:-limit]]
+    for job in expired:
+        if job["status"] == "error":
+            _cleanup_temp_input(job)
 
 
-def _configured_book_directories() -> List[str]:
+def _shutdown_imports() -> None:
+    """等待已提交的转换和登记完成，再回收仅供本次服务重试的上传副本。"""
+    global EXECUTOR
+    with _jobs_lock:
+        pool, EXECUTOR = EXECUTOR, None
+        active = list(IMPORT_JOBS)
+    if pool is not None:
+        pool.shutdown(wait=True)
+    with _jobs_lock:
+        ended = [IMPORT_JOBS.pop(key) for key in active if key in IMPORT_JOBS]
+    for job in ended:
+        if job.get("status") == "error":
+            _cleanup_temp_input(job)
+
+
+def _directory_path(value: object) -> str:
+    return clean_path(value) if isinstance(value, str) and "\0" not in value else ""
+
+
+def _configured_book_directories(config: Optional[dict] = None, errors: Optional[list] = None) -> List[str]:
     """配置里的书籍目录。Windows 上大小写不同的同一路径只保留第一次。"""
     out = []
     seen = set()
-    for item in CONFIG.get("book_directories", ["."]):
+    if config is None:
+        config = CONFIG
+    for raw in config.get("book_directories", ["."]):
+        item = _directory_path(raw)
+        if not item:
+            if errors is not None:
+                errors.append(f"无效书籍目录：{raw!r}")
+            continue
         key = _normp(item)
         if key in seen:
             continue
@@ -628,11 +959,24 @@ def _configured_book_directories() -> List[str]:
     return out
 
 
+def _import_base_directory() -> str:
+    config = _current_config()
+    directories = _configured_book_directories(config)
+    if not directories and config.get("book_directories"):
+        raise HTTPException(400, detail="没有有效的导入目录，请检查书籍目录配置")
+    base_dir = os.path.abspath(directories[0] if directories else ".")
+    try:
+        os.makedirs(base_dir, exist_ok=True)
+    except OSError as exc:
+        raise HTTPException(500, detail=f"导入目录不可用：{exc}") from exc
+    return base_dir
+
+
 def get_book_directories() -> List[str]:
     """获取所有书籍目录（包括从索引文件中提取的），进行路径规范化去重"""
     dirs = _configured_book_directories()
     seen = set(_normp(d) for d in dirs)
-    for book in load_books_index():
+    for book in _books_index_for_listing():
         book_dir = book.get("directory", "")
         if book_dir:
             nd = _normp(book_dir)
@@ -644,8 +988,13 @@ def get_book_directories() -> List[str]:
 
 # === 书籍缓存（支持多目录） ===
 
-# 缓存：book_id -> (目录路径, Book对象)
+# 以目录和书籍 ID 定位缓存，用打开的文件版本识别其他进程重新导入的书。
 _book_cache: OrderedDict[str, tuple] = OrderedDict()
+
+
+def _trim_book_cache() -> None:
+    while len(_book_cache) > BOOK_CACHE_MAX:
+        _book_cache.popitem(last=False)
 
 
 def _resolve_preferred_dir(preferred_dir: Optional[str]) -> Optional[str]:
@@ -665,8 +1014,8 @@ def find_book_path(book_id: str, preferred_dir: Optional[str] = None, fallback: 
         json_path = os.path.join(preferred, safe_book_id, "book.json")
         if os.path.exists(json_path):
             return preferred
-        if not fallback:
-            return None
+    if not fallback:
+        return None
 
     for base_dir in get_book_directories():
         book_path = os.path.join(base_dir, safe_book_id)
@@ -679,34 +1028,27 @@ def find_book_path(book_id: str, preferred_dir: Optional[str] = None, fallback: 
 def load_book_cached(book_id: str, preferred_dir: Optional[str] = None, fallback: bool = True) -> Optional[Book]:
     """从 JSON 文件加载书籍（支持多目录）"""
     safe_book_id = os.path.basename(book_id)
-    preferred = _resolve_preferred_dir(preferred_dir)
-    if preferred:
-        key = _cache_key(safe_book_id, preferred)
-        cached = _book_cache.get(key)
-        if cached and os.path.exists(os.path.join(cached[0], safe_book_id, "book.json")):
-            _book_cache.move_to_end(key)
-            return cached[1]
-
-    base_dir = find_book_path(safe_book_id, preferred, fallback=fallback)
+    base_dir = find_book_path(safe_book_id, preferred_dir, fallback=fallback)
     if not base_dir:
         return None
 
     key = _cache_key(safe_book_id, base_dir)
-    cached = _book_cache.get(key)
-    if cached:
-        _book_cache.move_to_end(key)
-        return cached[1]
-
     json_path = os.path.join(base_dir, safe_book_id, "book.json")
-
+    _trim_book_cache()
     try:
         with open(json_path, "r", encoding="utf-8") as f:
+            stat = os.fstat(f.fileno())
+            version = stat.st_ino, stat.st_mtime_ns, stat.st_size
+            cached = _book_cache.get(key)
+            if cached and cached[0] == version:
+                _book_cache.move_to_end(key)
+                return cached[1]
             data = json.load(f)
         book = Book.from_dict(data)
         if BOOK_CACHE_MAX > 0:
-            if len(_book_cache) >= BOOK_CACHE_MAX:
-                _book_cache.popitem(last=False)
-            _book_cache[key] = (base_dir, book)
+            _book_cache[key] = (version, book)
+            _book_cache.move_to_end(key)
+            _trim_book_cache()
         return book
     except Exception as e:
         print(f"加载书籍 {book_id} 时出错: {e}")
@@ -715,19 +1057,11 @@ def load_book_cached(book_id: str, preferred_dir: Optional[str] = None, fallback
 
 def get_book_base_dir(book_id: str, preferred_dir: Optional[str] = None, fallback: bool = True) -> Optional[str]:
     """获取书籍所在的基础目录"""
-    safe_book_id = os.path.basename(book_id)
-    preferred = _resolve_preferred_dir(preferred_dir)
-    if preferred:
-        key = _cache_key(safe_book_id, preferred)
-        cached = _book_cache.get(key)
-        if cached:
-            _book_cache.move_to_end(key)
-            return cached[0]
-    return find_book_path(safe_book_id, preferred, fallback=fallback)
+    return find_book_path(book_id, preferred_dir, fallback=fallback)
 
 
 def _drop_book_cache(book_id: str, base_dir: Optional[str] = None) -> None:
-    safe_id = os.path.basename(book_id or "")
+    safe_id = os.path.normcase(os.path.basename(book_id or ""))
     if base_dir:
         _book_cache.pop(_cache_key(safe_id, base_dir), None)
     _book_cache.pop(safe_id, None)
@@ -739,93 +1073,84 @@ def _drop_book_cache(book_id: str, base_dir: Optional[str] = None) -> None:
 
 def load_book_index(base_dir: str, folder_name: str) -> Optional[dict]:
     """加载轻量级索引用于书库列表"""
-    index_path = os.path.join(base_dir, folder_name, "index.json")
-    if os.path.exists(index_path):
-        try:
-            with open(index_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return None
+    try:
+        return read_book_index(Path(base_dir) / folder_name / "index.json")
+    except (OSError, ValueError):
+        return None
+
+
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".tif", ".tiff", ".ico", ".avif"}
 
 
 def find_cover_image(base_dir: str, folder_name: str) -> Optional[str]:
-    root = os.path.join(base_dir, folder_name)
-    images_dir = os.path.join(root, "images")
-    book_path = os.path.join(root, "book.json")
-    candidates = []
+    root = Path(base_dir) / folder_name
+    files = set()
+    # 老书可能把封面放在书籍根目录；纯文字书不必为查找封面读入所有正文。
+    for directory in (root / "images", root):
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if os.path.splitext(entry.name)[1].lower() in IMAGE_SUFFIXES and entry.is_file():
+                        files.add(entry.name)
+        except OSError:
+            continue
+    if len(files) <= 1:
+        return next(iter(files), None)
     try:
-        if os.path.exists(book_path):
-            with open(book_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            for ch in (data.get("spine", [])[:5] or []):
-                c = ch.get("content") or ""
-                m = re.search(r"<img[^>]*?src=['\"]([^'\"]+)['\"]", c)
-                if m:
-                    candidates.append(os.path.basename(m.group(1)))
-                m2 = re.search(r"<image[^>]*?(?:xlink:href|href)=['\"]([^'\"]+)['\"]", c)
-                if m2:
-                    candidates.append(os.path.basename(m2.group(1)))
-    except Exception:
+        with (root / "book.json").open(encoding="utf-8") as f:
+            data = json.load(f)
+        for ch in data.get("spine", [])[:5]:
+            content = ch.get("content") or ""
+            if "<img" not in content and "<image" not in content:
+                continue
+            for tag in BeautifulSoup(content, "html.parser").find_all(["img", "image"]):
+                src = tag.get("src") or tag.get("xlink:href") or tag.get("href") or ""
+                if re.match(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)", src.strip()):
+                    continue
+                name = os.path.basename(unquote(src.split("#", 1)[0].split("?", 1)[0]))
+                if name in files:
+                    return name
+    except (OSError, ValueError, TypeError, AttributeError):
         pass
-    for name in candidates:
-        p1 = os.path.join(images_dir, name)
-        p2 = os.path.join(root, name)
-        if os.path.exists(p1):
-            return name
-        if os.path.exists(p2):
-            return name
-    try:
-        if os.path.isdir(images_dir):
-            files = os.listdir(images_dir)
-            for x in files:
-                if re.search(r"(cover|封面|front)", x, re.I):
-                    return x
-            for x in files:
-                if x.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".svg")):
-                    return x
-    except Exception:
-        pass
-    return None
+    names = sorted(files, key=str.casefold)
+    return next((name for name in names if re.search(r"cover|封面|front", name, re.I)), names[0])
 
-def _build_book_info(book_id: str, base_dir: str, index: dict) -> dict:
+def _build_book_info(book_id: str, base_dir: str, index: dict, entry: Optional[dict] = None) -> dict:
     """根据索引数据构建书库列表所需的书籍信息字典"""
-    cover = find_cover_image(base_dir, book_id)
-    prog = get_reading_progress(book_id, base_dir)
+    cover = index.get("cover_image")
+    if not (isinstance(cover, str) and cover and os.path.basename(cover) == cover
+            and (Path(base_dir) / book_id / "images" / cover).is_file()):
+        cover = find_cover_image(base_dir, book_id)
+    progress_key = _progress_storage_key(book_id, base_dir, index, entry or {})
+    record = _stored_progress(book_id, base_dir, progress_key)
+    book = load_book_cached(book_id, base_dir, fallback=False) if record else None
+    prog = _read_progress_record(record, book) if book else None
+    chapters = len(book.spine) if book else index["chapters"]
     pct = None
     detail = None
-    try:
-        if prog and isinstance(index.get('chapters'), int) and index['chapters'] > 0:
-            pct = int(round(((prog.get('chapter_index', 0) + 1) / index['chapters']) * 100))
-            bobj = load_book_cached(book_id, base_dir)
-            if bobj and 0 <= prog.get('chapter_index', 0) < len(bobj.spine):
-                ci = prog.get('chapter_index', 0)
-                total = sum(len((ch.text or '')) for ch in bobj.spine)
-                read = sum(len((ch.text or '')) for ch in bobj.spine[:ci])
-                curr = len((bobj.spine[ci].text or ''))
-                detail = {
-                    "chapter_title": chapter_title_from_toc(bobj, ci),
-                    "read_words": read,
-                    "total_words": total,
-                    "current_chapter_words": curr
-                }
-    except Exception:
-        pass
+    if prog:
+        ci = prog["chapter_index"]
+        pct = round((ci + 1) / chapters * 100)
+        detail = {
+            "chapter_title": chapter_title_from_toc(book, ci),
+            "read_words": sum(len(ch.text or "") for ch in book.spine[:ci]),
+            "total_words": sum(len(ch.text or "") for ch in book.spine),
+            "current_chapter_words": len(book.spine[ci].text or "")
+        }
     return {
         "id": book_id,
+        "revision": _file_revision(Path(base_dir) / book_id / "book.json"),
         "title": index['title'],
         "author": ", ".join(index.get('authors', [])),
-        "chapters": index['chapters'],
+        "chapters": chapters,
         "location": base_dir,
+        "progress_key": progress_key,
+        "legacy_progress": progress_key == _normp(base_dir) + "|" + book_id,
         "cover": cover or "",
         "progress": prog or {},
         "progress_percent": pct,
         "progress_detail": detail
     }
-
-
-def _book_seen_key(book_id: str, directory: str) -> str:
-    return _normp(directory) + "|" + os.path.basename(book_id or "")
 
 
 def scan_all_books() -> List[dict]:
@@ -834,7 +1159,7 @@ def scan_all_books() -> List[dict]:
     seen_ids = set()
 
     # 首先从书籍索引文件加载
-    for book_entry in load_books_index():
+    for book_entry in _books_index_for_listing():
         book_id = book_entry.get("id", "")
         book_dir = book_entry.get("directory", ".")
         seen_key = _book_seen_key(book_id, book_dir)
@@ -844,9 +1169,10 @@ def scan_all_books() -> List[dict]:
             if os.path.isdir(full_path):
                 index = load_book_index(book_dir, book_id)
                 book_json = os.path.join(full_path, "book.json")
-                if index and os.path.exists(book_json):
+                if index and os.path.isfile(book_json):
                     seen_ids.add(seen_key)
-                    books.append(_build_book_info(book_id, book_dir, index))
+                    book_id = _disk_book_id(book_id, book_dir)
+                    books.append(_build_book_info(book_id, book_dir, index, book_entry))
 
     # 然后扫描配置的目录。目录暂时不可用时只跳过，不改配置。
     for base_dir in _configured_book_directories():
@@ -857,12 +1183,12 @@ def scan_all_books() -> List[dict]:
         try:
             for item in os.listdir(base_dir):
                 seen_key = _book_seen_key(item, base_dir)
-                if item.endswith("_data") and seen_key not in seen_ids:
+                if os.path.normcase(item).endswith("_data") and seen_key not in seen_ids:
                     full_path = os.path.join(base_dir, item)
                     if os.path.isdir(full_path):
                         index = load_book_index(base_dir, item)
                         book_json = os.path.join(full_path, "book.json")
-                        if index and os.path.exists(book_json):
+                        if index and os.path.isfile(book_json):
                             seen_ids.add(seen_key)
                             books.append(_build_book_info(item, base_dir, index))
         except Exception as e:
@@ -895,6 +1221,31 @@ def get_audio_cache_path(cache_key: str) -> Path:
     hash_name = hashlib.md5(cache_key.encode('utf-8')).hexdigest()
     return AUDIO_CACHE_DIR / f"{hash_name}.wav"
 
+
+def _audio_media_type(header: bytes, size: int) -> Optional[str]:
+    # 历史缓存统一使用 .wav 文件名，实际格式由合成引擎决定。
+    if header[:4] in (b"RIFF", b"RF64", b"RIFX") and header[8:12] == b"WAVE":
+        # 对标准 PCM 头检查采样数据是否完整。流式头的长度可能尚未回填。
+        if header[:4] == b"RIFF" and header[12:16] == b"fmt ":
+            declared = int.from_bytes(header[4:8], "little")
+            if declared != 0xffffffff and declared + 8 > size:
+                return None
+            if header[36:40] == b"data":
+                samples = int.from_bytes(header[40:44], "little")
+                if size <= 44 or (samples != 0xffffffff and samples > size - 44):
+                    return None
+        return "audio/wav"
+    if header.startswith(b"ID3"):
+        return "audio/mpeg"
+    if header.startswith(b"fLaC"):
+        return "audio/flac"
+    if header.startswith(b"OggS"):
+        return "audio/ogg"
+    if len(header) >= 4 and header[0] == 0xff and header[1] & 0xe0 == 0xe0:
+        return "audio/aac" if header[1] & 0xf6 == 0xf0 else "audio/mpeg"
+    return None
+
+
 @app.post("/api/tts/cache")
 async def save_audio_cache(
     cache_key: str = Body(..., embed=True, description="缓存键（文本+引擎）"),
@@ -902,53 +1253,105 @@ async def save_audio_cache(
 ):
     """保存音频到本地缓存目录"""
     try:
-        # 确保缓存目录存在
+        audio_bytes = base64.b64decode("".join(audio_data.split()), validate=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="音频数据格式错误") from exc
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="音频数据为空")
+    if not _audio_media_type(audio_bytes[:44], len(audio_bytes)):
+        raise HTTPException(status_code=400, detail="音频格式不受支持或数据不完整")
+    cache_path = get_audio_cache_path(cache_key)
+    try:
         AUDIO_CACHE_DIR.mkdir(exist_ok=True)
-        
-        # 解码音频数据
-        audio_bytes = base64.b64decode(audio_data)
-        
-        # 保存到文件
-        cache_path = get_audio_cache_path(cache_key)
-        cache_path.write_bytes(audio_bytes)
-        
+        tmp = tempfile.NamedTemporaryFile(dir=AUDIO_CACHE_DIR, delete=False)
+        try:
+            with tmp:
+                tmp.write(audio_bytes)
+            # Windows 上创建硬链接与同名替换可能互相拒绝访问。仅锁住目录项变更。
+            with file_lock(AUDIO_CACHE_DIR / ".cache"):
+                os.replace(tmp.name, cache_path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
         return {"success": True, "path": str(cache_path), "size": len(audio_bytes)}
-    except Exception as e:
+    except OSError as e:
         raise HTTPException(status_code=500, detail=f"保存缓存失败: {e}")
+
+class _CachedAudioResponse(FileResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # 无效 Range 和客户端中断也必须释放本次读取的硬链接。
+            Path(self.path).unlink(missing_ok=True)
+
 
 @app.get("/api/tts/cache")
 async def get_audio_cache(cache_key: str = Query(..., description="缓存键")):
     """从本地缓存获取音频"""
     cache_path = get_audio_cache_path(cache_key)
-    
-    if cache_path.exists():
-        return FileResponse(str(cache_path), media_type="audio/wav")
-    else:
-        # 返回 204 No Content 而不是 404，避免日志中出现大量"错误"
-        return Response(status_code=204)
+    # FileResponse 将在路由返回后重新打开文件。固定本次读取的版本，保留分段读取，
+    # 避免同键被覆盖或清理时文件头与内容错配。快照不参与清理和统计。
+    snapshot = AUDIO_CACHE_DIR / f".read-{uuid.uuid4().hex}"
+    headers = {"Cache-Control": "no-store"}
+    try:
+        with file_lock(AUDIO_CACHE_DIR / ".cache"):
+            snapshot.hardlink_to(cache_path)
+    except FileNotFoundError:
+        return Response(status_code=204, headers=headers)
+    except OSError:
+        # 只读目录和不支持硬链接的文件系统仍可整段读取。
+        try:
+            data = cache_path.read_bytes()
+        except FileNotFoundError:
+            return Response(status_code=204, headers=headers)
+        media = _audio_media_type(data[:44], len(data))
+        if not media:
+            return Response(status_code=204, headers=headers)
+        return Response(data, media_type=media, headers=headers)
+
+    try:
+        with snapshot.open("rb") as audio:
+            stat = os.fstat(audio.fileno())
+            media = _audio_media_type(audio.read(44), stat.st_size)
+        if media:
+            return _CachedAudioResponse(snapshot, media_type=media, stat_result=stat, headers=headers)
+    except OSError:
+        snapshot.unlink(missing_ok=True)
+        raise
+    snapshot.unlink(missing_ok=True)
+    return Response(status_code=204, headers=headers)
+
+
+def _audio_cache_files():
+    for path in AUDIO_CACHE_DIR.glob("*.wav"):
+        if re.fullmatch(r"[0-9a-f]{32}", path.stem) and path.is_file():
+            yield path
 
 @app.delete("/api/tts/cache")
 async def clear_audio_cache():
     """清空所有音频缓存"""
     try:
-        if AUDIO_CACHE_DIR.exists():
-            shutil.rmtree(AUDIO_CACHE_DIR)
-            AUDIO_CACHE_DIR.mkdir(exist_ok=True)
+        if AUDIO_CACHE_DIR.is_dir():
+            with file_lock(AUDIO_CACHE_DIR / ".cache"):
+                for path in _audio_cache_files():
+                    path.unlink(missing_ok=True)
         return {"success": True, "message": "缓存已清空"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"清空缓存失败: {e}")
 
 @app.get("/api/tts/cache/stats")
 async def get_cache_stats():
-    """获取缓存统计信息"""
-    if not AUDIO_CACHE_DIR.exists():
-        return {"count": 0, "total_size": 0, "path": str(AUDIO_CACHE_DIR)}
-    
-    files = list(AUDIO_CACHE_DIR.glob("*.wav"))
-    total_size = sum(f.stat().st_size for f in files)
+    """统计缓存文件的实际磁盘占用，包括仍待清理的损坏文件。"""
+    count = total_size = 0
+    for path in _audio_cache_files():
+        try:
+            total_size += path.stat().st_size
+            count += 1
+        except FileNotFoundError:
+            continue
     
     return {
-        "count": len(files),
+        "count": count,
         "total_size": total_size,
         "total_size_mb": round(total_size / 1024 / 1024, 2),
         "path": str(AUDIO_CACHE_DIR.absolute())
@@ -965,10 +1368,11 @@ async def chrome_devtools_manifest():
 @app.get("/", response_class=HTMLResponse)
 async def library_view(request: Request):
     """列出所有已处理的书籍"""
+    revision = _shelf_revision()
     books = scan_all_books()
-    return templates.TemplateResponse("library.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "library.html", {
         "books": books,
+        "library_revision": revision,
         # 目录标签仅显示配置中的目录
         "directories_config": _configured_book_directories()
     })
@@ -980,7 +1384,7 @@ async def serve_image(book_id: str, image_name: str, book_dir: Optional[str] = Q
     safe_book_id = os.path.basename(book_id)
     safe_image_name = os.path.basename(image_name)
     
-    base_dir = get_book_base_dir(book_id, book_dir)
+    base_dir = get_book_base_dir(book_id, book_dir, fallback=not bool(book_dir))
     if not base_dir:
         raise HTTPException(status_code=404, detail="书籍未找到")
     
@@ -991,7 +1395,6 @@ async def serve_image(book_id: str, image_name: str, book_dir: Optional[str] = Q
         os.path.abspath(os.path.join(root_dir, safe_image_name)),
     ]
 
-    IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".tif", ".tiff", ".ico", ".avif"}
     suffix = os.path.splitext(safe_image_name)[1].lower()
     for img_path in candidates:
         in_images = img_path.startswith(images_dir + os.sep)
@@ -1003,7 +1406,7 @@ async def serve_image(book_id: str, image_name: str, book_dir: Optional[str] = Q
     raise HTTPException(status_code=404, detail="图片未找到")
 
 
-LOCAL_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico", ".avif"}
+LOCAL_IMAGE_SUFFIXES = IMAGE_SUFFIXES - {".svg"}
 
 
 @app.get("/api/local-image")
@@ -1024,11 +1427,82 @@ async def local_image(path: str = Query(..., description="本机图片路径")):
 
 @app.get("/read/{book_id}")
 async def redirect_to_first_chapter(book_id: str, request: Request):
-    """重定向到第一章"""
-    url = f"/read/{book_id}/0"
-    if request.url.query:
-        url += "?" + request.url.query
+    """默认从头阅读。书库恢复滚动位置时先核对换版后的实际章节。"""
+    chapter = 0
+    # ASGI 的 path 已解码，直接拆 request.url 会把书名内的 # 或 ? 当作 URL 分隔符。
+    params = request.query_params
+    query = urlencode([(k, v) for k, v in params.multi_items() if k not in ("resume_chapter", "resume_href")])
+    if "resume_chapter" in params:
+        try:
+            saved = _progress_index(params["resume_chapter"])
+        except ValueError:
+            saved = None
+        if saved is not None:
+            directory = params.get("dir")
+            book = load_book_cached(book_id, directory, fallback=not directory)
+            if book:
+                chapter = _resolve_progress_chapter(book, saved, params.get("resume_href")) or 0
+    url = f"/read/{quote(book_id, safe='')}/{chapter}"
+    if query:
+        url += "?" + query
     return RedirectResponse(url=url, status_code=302)
+
+
+def _rewrite_chapter_images(book_id, images, chapter_href, html, dir_q):
+    """只重写实际的图片属性，避免把正文、data-src 或内嵌图片当作本地路径。"""
+    if not re.search(r"<(?:img|image|source)\b|\burl\s*\(", html, re.I):
+        return html
+    images = images or {}
+    local = set(images.values())
+    prefix = f"/read/{quote(book_id, safe='')}/images/"
+
+    def image_url(value: str, *, converted: bool = False) -> str:
+        src = value.strip()
+        if not src or re.match(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//|#|\?)", src):
+            return value
+        path, _, fragment = src.partition("#")
+        path = path.split("?", 1)[0]
+        # 导入时 img 和 SVG 的地址已转换；srcset 和 CSS 仍相对于原章节。
+        if converted and path in local:
+            mapped = path
+        elif path.startswith("/read/"):
+            mapped = unquote(path)
+        else:
+            mapped = _lookup_image(images, chapter_href, path) or unquote(path)
+        name = os.path.basename(mapped)
+        if not name:
+            return value
+        suffix = "#" + quote(fragment, safe="%") if fragment else ""
+        return prefix + quote(name, safe="") + dir_q + suffix
+
+    def srcset(value: str) -> str:
+        # 候选 URL 可以含逗号（例如 data:image/png;base64,...），描述符以逗号分隔。
+        candidates = []
+        while parts := value.lstrip(" ,\t\r\n\f").split(None, 1):
+            url = parts[0]
+            value = parts[1] if len(parts) > 1 else ""
+            descriptor = ""
+            if not url.endswith(","):
+                descriptor, _, value = value.partition(",")
+            candidates.append((image_url(url.rstrip(",")) + " " + descriptor).strip())
+        return ", ".join(candidates)
+
+    def css_url(match):
+        src = match.group(2)
+        rewritten = image_url(src)
+        return match.group(0) if rewritten == src else f"url('{rewritten}')"
+
+    soup = BeautifulSoup(html, "html.parser")
+    attributes = {"img": ("src",), "image": ("href", "xlink:href"), "source": ()}
+    for tag in soup.find_all(list(attributes)):
+        for attr in attributes[tag.name]:
+            if tag.get(attr):
+                tag[attr] = image_url(tag[attr], converted=True)
+        if tag.get("srcset"):
+            tag["srcset"] = srcset(tag["srcset"])
+    for tag in soup.find_all(style=True):
+        tag["style"] = re.sub(r"""url\(\s*(["']?)([^"')]+?)\1\s*\)""", css_url, tag["style"], flags=re.I)
+    return soup.decode_contents()
 
 
 @app.get("/read/{book_id}/{chapter_index}", response_class=HTMLResponse)
@@ -1039,8 +1513,11 @@ async def read_chapter(
     book_dir: Optional[str] = Query(None, alias="dir"),
 ):
     """阅读器主界面"""
-    book = load_book_cached(book_id, book_dir)
-    resolved_dir = get_book_base_dir(book_id, book_dir) or ""
+    tts_config = _current_config().get("tts", {})
+    tts_config = {**tts_config, "saved_refs": _saved_refs(tts_config)}
+    resolved_dir = get_book_base_dir(book_id, book_dir, fallback=not bool(book_dir)) or ""
+    book_id = _disk_book_id(book_id, resolved_dir)
+    book = load_book_cached(book_id, resolved_dir, fallback=False)
     dir_q = ("?dir=" + quote(resolved_dir, safe="")) if resolved_dir else ""
     if not book:
         raise HTTPException(status_code=404, detail="书籍未找到")
@@ -1052,77 +1529,15 @@ async def read_chapter(
     prev_idx = chapter_index - 1 if chapter_index > 0 else None
     next_idx = chapter_index + 1 if chapter_index < len(book.spine) - 1 else None
 
-    # 获取 TTS 配置
-    tts_config = CONFIG.get("tts", {})
+    content_html = _rewrite_chapter_images(book_id, book.images, current_chapter.href, current_chapter.content, dir_q)
 
-    # 重写图片地址为 /read/{book_id}/images/<name>
-    def rewrite_image_src(book_id: str, html: str) -> str:
-        try:
-            def map_url(u: str) -> str:
-                if u.startswith(('http://', 'https://', 'data:')):
-                    return u
-                clean = u.split('#', 1)[0].split('?', 1)[0]
-                if clean.startswith('/read/'):
-                    name = os.path.basename(clean)
-                else:
-                    mapped = _lookup_image(book.images or {}, current_chapter.href, clean)
-                    name = os.path.basename(mapped or clean)
-                return f"/read/{book_id}/images/{name}{dir_q}"
-
-            def repl_src(m):
-                quote = m.group(2)
-                src = m.group(3)
-                new = map_url(src)
-                return f"<img{m.group(1)}src={quote}{new}{quote}"
-
-            def repl_srcset(m):
-                attr = m.group(1)
-                quote = m.group(2)
-                val = m.group(3)
-                parts = [p.strip() for p in val.split(',') if p.strip()]
-                new_parts = []
-                for p in parts:
-                    segs = p.split()
-                    if not segs:
-                        continue
-                    url = segs[0]
-                    rest = ' '.join(segs[1:])
-                    new_url = map_url(url)
-                    new_parts.append((new_url + (' ' + rest if rest else '')).strip())
-                new_val = ', '.join(new_parts) if new_parts else val
-                return f"{attr}={quote}{new_val}{quote}"
-
-            html = re.sub(r"<img([^>]*?)src=([\"'])([^\"']+)\2", repl_src, html)
-            html = re.sub(r"(srcset)=([\"'])([^\"']+)\2", repl_srcset, html)
-            # 兼容 SVG: <image xlink:href="..."> 和 <image href="...">
-            html = re.sub(r"<image([^>]*?)xlink:href=([\"'])([^\"']+)\2", 
-                          lambda m: f"<image{m.group(1)}xlink:href={m.group(2)}{map_url(m.group(3))}{m.group(2)}", html)
-            html = re.sub(r"<image([^>]*?)href=([\"'])([^\"']+)\2", 
-                          lambda m: f"<image{m.group(1)}href={m.group(2)}{map_url(m.group(3))}{m.group(2)}", html)
-            # 重写内联样式中的 url(...) 引用
-            def repl_style(m):
-                attr = m.group(1)
-                quote = m.group(2)
-                val = m.group(3)
-                def _rewrite_urls(s: str) -> str:
-                    return re.sub(r"url\((['\"]?)([^'\")]+)\1\)", 
-                                   lambda um: f"url('{map_url(um.group(2))}')", s)
-                new_val = _rewrite_urls(val)
-                return f"{attr}={quote}{new_val}{quote}"
-            html = re.sub(r"(style)=([\"'])([^\"']+)\2", repl_style, html)
-            return html
-        except Exception:
-            return html
-
-    content_html = rewrite_image_src(book_id, current_chapter.content)
-
-    return templates.TemplateResponse("reader.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "reader.html", {
         "book": book,
         "current_chapter": current_chapter,
         "chapter_index": chapter_index,
         "book_id": book_id,
         "book_dir": resolved_dir,
+        "progress_key": _progress_storage_key(book_id, resolved_dir),
         "dir_q": dir_q,
         "prev_idx": prev_idx,
         "next_idx": next_idx,
@@ -1139,75 +1554,117 @@ async def read_chapter(
 @app.get("/api/config")
 async def get_config():
     """获取当前配置"""
-    return CONFIG
+    return _current_config()
+
+
+def _saved_refs(tts: dict) -> list:
+    """兼容早期的纯路径记录，单条损坏记录不影响其余参考音频。"""
+    refs = []
+    for item in tts.get("saved_refs", []):
+        if isinstance(item, str):
+            item = {"path": item}
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            continue
+        path = clean_path(item["path"])
+        if path:
+            prompt = item.get("prompt")
+            refs.append({**item, "path": path, "prompt": prompt if isinstance(prompt, str) else ""})
+    return refs
+
+
+def _remember_ref(path: str, prompt: str) -> list:
+    path = clean_path(path)
+    if not path:
+        raise HTTPException(400, detail="参考音频路径不能为空")
+    with _edit_config() as config:
+        refs = _saved_refs(config["tts"])
+        remaining = [ref for ref in refs if (ref["path"], ref["prompt"]) != (path, prompt)]
+        config["tts"]["saved_refs"] = [{"path": path, "prompt": prompt}, *remaining[:99]]
+    return config["tts"]["saved_refs"]
+
+
+REFERENCE_AUDIO_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac"}
+
+
+def _reference_name(file: UploadFile) -> Path:
+    if not file or not file.filename:
+        raise HTTPException(400, detail="文件无效")
+    name = Path(file.filename.replace("\\", "/")).name
+    if not name or (Path(name).suffix.lower() not in REFERENCE_AUDIO_EXTS
+                    and not (file.content_type or "").lower().startswith("audio/")):
+        raise HTTPException(400, detail="请选择音频文件")
+    return Path(name)
 
 
 @app.post("/api/tts/upload-ref")
 async def upload_tts_ref(file: UploadFile = File(...)):
-    if not file or not file.filename:
-        raise HTTPException(status_code=400, detail="文件无效")
+    name = _reference_name(file)
+    pending = None
     try:
         TTS_REF_UPLOAD_DIR.mkdir(exist_ok=True)
-        suffix = Path(file.filename).suffix or ".wav"
-        original_name = Path(file.filename).stem
-        raw = await file.read()
-        name_seed = f"{file.filename}-{time.time()}"
-        hash_name = hashlib.md5(name_seed.encode("utf-8")).hexdigest()
-        save_path = TTS_REF_UPLOAD_DIR / f"{hash_name}{suffix}"
-        with open(save_path, "wb") as f:
-            f.write(raw)
-        abs_path = str(save_path.absolute())
-        refs = CONFIG.setdefault("tts", {}).setdefault("saved_refs", [])
-        refs = [r for r in refs if not (r.get("path") == abs_path and r.get("prompt") == original_name)]
-        refs.insert(0, {"path": abs_path, "prompt": original_name})
-        CONFIG["tts"]["saved_refs"] = refs[:100]
-        save_config(CONFIG)
-        return {"success": True, "path": abs_path}
+        # 独占创建，失败回滚只能清理本次上传的文件。
+        with tempfile.NamedTemporaryFile(dir=TTS_REF_UPLOAD_DIR, prefix="ref_",
+                                         suffix=name.suffix or ".wav", delete=False) as out:
+            pending = Path(out.name)
+            while chunk := await file.read(1024 * 1024):
+                out.write(chunk)
+            if not out.tell():
+                raise HTTPException(400, detail="上传的音频为空")
+        path = str(pending.absolute())
+        refs = _remember_ref(path, name.stem)
+        pending = None
+        return {"success": True, "path": path, "refs": refs}
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"上传参考音频失败: {e}")
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
+async def _index_management(api_url: str, method: str, endpoint: str, *, timeout=10.0, **kwargs):
+    """IndexTTS 管理接口只有成功且可解析的响应才可供页面使用。"""
+    base = api_url.strip().rstrip("/")
+    if not base:
+        raise HTTPException(400, detail="IndexTTS2 API 地址未配置")
+    try:
+        response = await HTTP_CLIENT.request(method, f"{base}/{endpoint}", timeout=timeout, **kwargs)
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, detail="IndexTTS2 请求超时") from exc
+    except httpx.RequestError as exc:
+        raise HTTPException(503, detail=f"无法连接到 IndexTTS2：{exc}") from exc
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if not response.is_success or (isinstance(data, dict) and data.get("success") is False):
+        status = response.status_code if response.is_error else 502
+        detail = (data.get("detail") or data.get("message")) if isinstance(data, dict) else None
+        raise HTTPException(status, detail=detail or response.text[:500] or "IndexTTS2 请求失败")
+    if not isinstance(data, list if method == "GET" else dict):
+        raise HTTPException(502, detail="IndexTTS2 返回数据格式错误")
+    return data
 
 
 @app.post("/api/tts/upload-indextts-ref")
 async def upload_indextts_ref(file: UploadFile = File(...), api_url: str = Query(..., description="IndexTTS2 API 地址")):
-    if not file or not file.filename:
-        raise HTTPException(status_code=400, detail="文件无效")
-    api_url_clean = (api_url or "").strip()
-    if not api_url_clean:
-        raise HTTPException(status_code=400, detail="IndexTTS2 API 地址未配置")
-    api_url_clean = api_url_clean.rstrip("/")
+    name = _reference_name(file)
+    if not await file.read(1):
+        raise HTTPException(400, detail="上传的音频为空")
+    await file.seek(0)
+    data = await _index_management(api_url, "POST", "upload_audio", timeout=300.0, files={
+        "audio_file": (name.name, file.file, file.content_type or "audio/wav"),
+    })
+    path = data.get("file_path")
+    if not isinstance(path, str) or not path.strip():
+        raise HTTPException(502, detail="IndexTTS2 返回数据缺少文件路径")
     try:
-        raw = await file.read()
-        files = {
-            "audio_file": (file.filename, raw, file.content_type or "audio/wav"),
-        }
-        resp = await HTTP_CLIENT.post(f"{api_url_clean}/upload_audio", files=files, timeout=300.0)
-        try:
-            data = resp.json()
-        except Exception:
-            raise HTTPException(status_code=resp.status_code or 500, detail="IndexTTS2 上传参考音频失败")
-        if resp.status_code != 200:
-            detail = None
-            if isinstance(data, dict):
-                detail = data.get("message") or data.get("detail")
-            raise HTTPException(status_code=resp.status_code, detail=detail or "IndexTTS2 上传参考音频失败")
-        if not isinstance(data, dict):
-            raise HTTPException(status_code=500, detail="IndexTTS2 返回数据格式错误")
-        file_path = data.get("file_path")
-        if not file_path:
-            raise HTTPException(status_code=500, detail="IndexTTS2 返回数据缺少文件路径")
-        original_name = Path(file.filename).stem
-        refs = CONFIG.setdefault("tts", {}).setdefault("saved_refs", [])
-        refs = [r for r in refs if not (r.get("path") == file_path and r.get("prompt") == original_name)]
-        refs.insert(0, {"path": file_path, "prompt": original_name})
-        CONFIG["tts"]["saved_refs"] = refs[:100]
-        save_config(CONFIG)
-        return {"success": True, "path": file_path}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"上传参考音频失败: {e}")
+        refs = _remember_ref(path, name.stem)
+    except (ValueError, OSError) as exc:
+        # 文件已提交到独立服务，保留返回的路径，避免用户反复上传。
+        return {"success": True, "path": path, "warning": f"已上传音频，但保存常用列表失败：{exc}"}
+    return {"success": True, "path": path, "refs": refs}
 
 
 # === 参考音频列表配置 ===
@@ -1215,8 +1672,7 @@ async def upload_indextts_ref(file: UploadFile = File(...), api_url: str = Query
 @app.get("/api/tts/refs")
 async def get_saved_refs():
     """获取已保存的参考音频列表"""
-    refs = CONFIG.get("tts", {}).get("saved_refs", [])
-    return {"refs": refs}
+    return {"refs": _saved_refs(_current_config()["tts"])}
 
 
 @app.post("/api/tts/refs")
@@ -1225,27 +1681,33 @@ async def add_saved_ref(
     prompt: str = Body("", embed=True, description="参考文本")
 ):
     """添加参考音频到配置"""
-    path_clean = clean_path(path)
-    refs = CONFIG.setdefault("tts", {}).setdefault("saved_refs", [])
-    # 去重：同路径同文本仅保留一份
-    refs = [r for r in refs if not (r.get("path") == path_clean and r.get("prompt") == prompt)]
-    refs.insert(0, {"path": path_clean, "prompt": prompt})
-    # 最多保留100条
-    CONFIG["tts"]["saved_refs"] = refs[:100]
-    save_config(CONFIG)
-    return {"success": True, "refs": CONFIG["tts"]["saved_refs"]}
+    return {"success": True, "refs": _remember_ref(path, prompt)}
 
 
 @app.delete("/api/tts/refs")
 async def delete_saved_ref(
-    path: str = Query(..., description="要删除的参考音频路径")
+    path: str = Query(..., description="要删除的参考音频路径"),
+    prompt: Optional[str] = Query(None, description="指定时仅删除对应文本，省略则删除该路径的全部记录"),
 ):
     """删除指定参考音频"""
     path_clean = clean_path(path)
-    refs = CONFIG.setdefault("tts", {}).setdefault("saved_refs", [])
-    CONFIG["tts"]["saved_refs"] = [r for r in refs if r.get("path") != path_clean]
-    save_config(CONFIG)
-    return {"success": True, "refs": CONFIG["tts"]["saved_refs"]}
+    if not path_clean:
+        raise HTTPException(400, detail="参考音频路径不能为空")
+    with _edit_config() as config:
+        refs = _saved_refs(config["tts"])
+        config["tts"]["saved_refs"] = [
+            r for r in refs if r["path"] != path_clean or (prompt is not None and r["prompt"] != prompt)
+        ]
+    return {"success": True, "refs": config["tts"]["saved_refs"]}
+
+
+def _ref_directory_files(directory: str) -> list:
+    if not directory:
+        return []
+    files = [path for path in Path(directory).iterdir()
+             if path.suffix.lower() in REFERENCE_AUDIO_EXTS and path.is_file()]
+    return [{"name": path.name, "path": str(path), "prompt": path.stem}
+            for path in sorted(files, key=lambda p: p.name.casefold())]
 
 @app.post("/api/tts/ref-dir")
 async def save_ref_audio_dir(
@@ -1253,44 +1715,35 @@ async def save_ref_audio_dir(
 ):
     """保存参考音频目录到配置"""
     dir_clean = clean_path(dir_path)
-    CONFIG.setdefault("tts", {})["ref_audio_dir"] = dir_clean
-    save_config(CONFIG)
-    return {"success": True, "dir_path": dir_clean}
+    try:
+        files = await asyncio.to_thread(_ref_directory_files, dir_clean)
+    except (OSError, ValueError) as e:
+        raise HTTPException(400, detail=f"阅读器无法读取参考音频目录：{e}") from e
+    _save_config_changes({"tts": {"ref_audio_dir": dir_clean}})
+    return {"success": True, "dir_path": dir_clean, "files": files}
 
 
 @app.get("/api/tts/ref-dir")
 async def get_ref_audio_dir():
     """获取已保存的参考音频目录"""
-    dir_path = CONFIG.get("tts", {}).get("ref_audio_dir", "")
-    if not dir_path:
-        return {"dir_path": "", "files": []}
-    
-    # 扫描目录中的音频文件
-    audio_files = []
-    dir_p = Path(dir_path)
-    if dir_p.is_dir():
-        for ext in ['*.mp3', '*.wav', '*.flac', '*.ogg', '*.m4a']:
-            for f in dir_p.glob(ext):
-                audio_files.append({
-                    "name": f.name,
-                    "path": str(f),
-                    "prompt": f.stem  # 文件名（不含扩展名）作为提示文本
-                })
-    
-    return {"dir_path": dir_path, "files": audio_files}
+    dir_path = _current_config().get("tts", {}).get("ref_audio_dir", "")
+    try:
+        files = await asyncio.to_thread(_ref_directory_files, dir_path)
+    except (OSError, ValueError, TypeError) as e:
+        return {"dir_path": dir_path, "files": [], "warning": f"参考音频目录暂不可用：{e}"}
+    return {"dir_path": dir_path, "files": files}
 
 
 @app.post("/api/tts/preload")
-async def set_preload_count(count: int = Body(..., embed=True, description="预加载段数，-1表示不限制")):
+async def set_preload_count(count: int = Body(..., embed=True, ge=-1, strict=True, description="预加载段数，-1表示不限制")):
     """设置预加载段数并保存配置"""
-    CONFIG.setdefault("tts", {})["preload_count"] = count
-    save_config(CONFIG)
+    _save_config_changes({"tts": {"preload_count": count}})
     return {"success": True, "preload_count": count}
 
 
 @app.get("/api/config/advanced")
 async def get_advanced_config():
-    cfg = CONFIG
+    cfg = _current_config()
     cache_cfg = cfg.get("cache", {})
     return {
         "reading_progress_save_interval": cfg.get("reading_progress_save_interval", READING_PROGRESS_SAVE_INTERVAL),
@@ -1301,36 +1754,32 @@ async def get_advanced_config():
 
 @app.post("/api/config/advanced")
 async def update_advanced_config(payload: Dict[str, Any]):
-    global READING_PROGRESS_SAVE_INTERVAL, IMPORT_JOBS_MAX, BOOK_CACHE_MAX
-    cfg = CONFIG
-    changed = False
+    changes = {}
+    def limit(value):
+        if isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
+            raise ValueError("缓存和任务数量必须是整数")
+        return max(0, int(value))
+
     try:
         if "reading_progress_save_interval" in payload:
+            if isinstance(payload["reading_progress_save_interval"], bool):
+                raise ValueError("进度保存间隔必须是数字")
             v = float(payload["reading_progress_save_interval"])
+            if not math.isfinite(v) or v > threading.TIMEOUT_MAX:
+                raise ValueError("进度保存间隔超出范围")
             if v < 0:
                 v = 0.0
-            cfg["reading_progress_save_interval"] = v
-            READING_PROGRESS_SAVE_INTERVAL = v
-            changed = True
+            changes["reading_progress_save_interval"] = v
         if "import_jobs_max" in payload:
-            v = int(payload["import_jobs_max"])
-            if v < 0:
-                v = 0
-            cfg["import_jobs_max"] = v
-            IMPORT_JOBS_MAX = v
-            changed = True
+            changes["import_jobs_max"] = limit(payload["import_jobs_max"])
         if "cache_max_books" in payload:
-            v = int(payload["cache_max_books"])
-            if v < 0:
-                v = 0
-            cache_cfg = cfg.setdefault("cache", {})
-            cache_cfg["max_books"] = v
-            BOOK_CACHE_MAX = v
-            changed = True
+            changes["cache"] = {"max_books": limit(payload["cache_max_books"])}
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"参数解析错误: {e}")
-    if changed:
-        save_config(cfg)
+    if changes:
+        _save_config_changes(changes)
+        _trim_book_cache()
+        _compact_import_jobs()
     return {
         "success": True,
         "config": {
@@ -1346,9 +1795,11 @@ async def update_advanced_config(payload: Dict[str, Any]):
 async def get_progress(
     book_id: str = Query(..., description="书籍 ID"),
     directory: Optional[str] = Query(None, description="书籍所在目录"),
+    progress_key: Optional[str] = None,
 ):
     """获取朗读进度"""
-    progress = get_reading_progress(book_id, directory)
+    _current_config()
+    progress = get_reading_progress(book_id, directory, progress_key)
     return progress or {}
 
 
@@ -1366,36 +1817,56 @@ async def save_progress(request: Request):
             data = dict(form)
         except Exception:
             data = {}
-    book_id = str(data.get("book_id", ""))
-    try:
-        chapter_index = int(data.get("chapter_index", 0))
-    except Exception:
-        chapter_index = 0
-    try:
-        paragraph_index = int(data.get("paragraph_index", 0))
-    except Exception:
-        paragraph_index = 0
-    if not book_id:
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="进度参数格式错误")
+    book_id = data.get("book_id")
+    if not isinstance(book_id, str) or not book_id.strip():
         raise HTTPException(status_code=400, detail="book_id 不能为空")
-    directory = str(data.get("directory") or "").strip() or None
-    set_reading_progress(book_id, chapter_index, paragraph_index, directory)
+    try:
+        chapter_index = _progress_index(data["chapter_index"])
+        paragraph_index = _progress_index(data.get("paragraph_index", 0))
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="章节和段落索引必须是非负整数") from exc
+    href = data.get("chapter_href")
+    if href is not None and not isinstance(href, str):
+        raise HTTPException(status_code=400, detail="章节文件名格式错误")
+    _current_config()
+    matches = _progress_directories(book_id, data.get("directory"))
+    if len(matches) > 1:
+        raise HTTPException(409, detail="存在同名书籍，请指定书籍目录")
+    directory = matches[0] if matches else None
+    if directory:
+        book_id = _disk_book_id(book_id, directory)
+    key = _progress_storage_key(book_id, directory)
+    if "progress_key" in data and data["progress_key"] != key:
+        raise HTTPException(409, detail="书籍已变更，请重新打开书籍")
+    book = load_book_cached(book_id, directory, fallback=False)
+    if book:
+        chapter_index = _resolve_progress_chapter(book, chapter_index, href)
+        if chapter_index is None:
+            raise HTTPException(status_code=409 if href else 400, detail="章节不存在，请重新打开书籍")
+        href = book.spine[chapter_index].href
+    elif href or (directory and (Path(directory) / book_id / "book.json").exists()):
+        raise HTTPException(status_code=409, detail="书籍已不可用，请重新打开书籍")
+    set_reading_progress(book_id, chapter_index, paragraph_index, directory, href, storage_key=key)
     return {"success": True}
+
+
+async def _directory_payload(request: Request) -> tuple[str, dict]:
+    try:
+        data = await request.json()
+    except ValueError as exc:
+        raise HTTPException(400, detail="目录参数格式错误") from exc
+    path = _directory_path(data.get("path")) if isinstance(data, dict) else ""
+    if not path:
+        raise HTTPException(400, detail="请提供有效的目录路径")
+    return os.path.abspath(path), data
 
 
 @app.post("/api/config/add-directory")
 async def add_directory(request: Request):
     """添加书籍目录"""
-    data = await request.json()
-    path = data.get("path", "")
-    
-    # 清理路径（移除引号等）
-    path = clean_path(path)
-    
-    if not path:
-        raise HTTPException(status_code=400, detail="路径不能为空")
-    
-    # 规范化路径
-    path = os.path.abspath(path)
+    path, _ = await _directory_payload(request)
     norm_new = _normp(path)
     
     if not os.path.exists(path):
@@ -1405,42 +1876,62 @@ async def add_directory(request: Request):
     if not os.path.isdir(path):
         raise HTTPException(status_code=400, detail="请输入目录路径，不是文件路径")
     
-    if not any(_normp(item) == norm_new for item in CONFIG.get("book_directories", [])):
-        CONFIG["book_directories"].append(path)
-        save_config(CONFIG)
-    
-    return {"success": True, "directories": CONFIG["book_directories"]}
+    try:
+        with _edit_config() as config:
+            if not any(_normp(item) == norm_new for item in _configured_book_directories(config)):
+                config["book_directories"].append(path)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(500, detail=f"添加目录失败：{exc}") from exc
+    return {"success": True, "directories": _configured_book_directories(config)}
 
 
 @app.post("/api/config/remove-directory")
 async def remove_directory(request: Request):
-    data = await request.json()
-    raw = data.get("path", "")
-    keep_index = bool(data.get("keep_index", False))
-    raw = clean_path(raw)
-    target = _normp(raw) if raw else ""
-    # 配置目录移除（规范化匹配）
-    cur_dirs = CONFIG.get("book_directories", [])
-    new_dirs = [d for d in cur_dirs if _normp(d) != target]
-    if len(new_dirs) != len(cur_dirs):
-        CONFIG["book_directories"] = new_dirs
-        save_config(CONFIG)
-    # 索引目录移除（规范化匹配），默认执行；当 keep_index=true 时跳过
-    if not keep_index:
-        index_entries = load_books_index()
-        if index_entries:
-            filtered = [b for b in index_entries if _normp(b.get("directory", "")) != target]
-            if len(filtered) != len(index_entries):
-                save_books_index(filtered)
-    return {
-        "success": True,
-        # 返回目录标签的数据（仅配置目录）
-        "directories": CONFIG.get("book_directories", [])
-    }
+    path, data = await _directory_payload(request)
+    flag = str(data.get("keep_index", False)).strip().lower()
+    if flag not in ("true", "false", "1", "0"):
+        raise HTTPException(400, detail="keep_index 必须为布尔值")
+    keep_index = flag in ("true", "1")
+    target = _normp(path)
+
+    def matches(raw):
+        directory = _directory_path(raw)
+        return bool(directory) and _normp(directory) == target
+
+    try:
+        # 先提交索引，失败则退出 _edit_config，不写入目录配置。保留索引模式无需打开索引文件。
+        with _library_lock, (nullcontext() if keep_index else file_lock(BOOKS_INDEX_FILE)):
+            index_written = False
+            try:
+                with _edit_config() as config:
+                    config["book_directories"] = [d for d in config["book_directories"] if not matches(d)]
+                    if not keep_index:
+                        entries = load_books_index()
+                        filtered = [e for e in entries if not matches(e.get("directory", "."))]
+                        if len(filtered) != len(entries):
+                            save_books_index(filtered)
+                            index_written = True
+            except (OSError, ValueError):
+                if index_written:
+                    _rollback_books_index(entries)
+                raise
+    except (OSError, ValueError) as exc:
+        raise HTTPException(500, detail=f"移除目录失败：{exc}") from exc
+    return {"success": True, "directories": _configured_book_directories(config)}
+
+async def _import_payload(request: Request) -> dict:
+    try:
+        data = await request.json()
+    except ValueError as exc:
+        raise HTTPException(400, detail="导入参数不是有效的 JSON") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("path"), str):
+        raise HTTPException(400, detail="请提供文件或目录路径")
+    return data
+
 
 @app.post("/api/import/book")
 async def import_book(request: Request):
-    data = await request.json()
+    data = await _import_payload(request)
     path = clean_path(data.get("path", ""))
     if not path:
         raise HTTPException(status_code=400, detail="路径不能为空")
@@ -1451,31 +1942,49 @@ async def import_book(request: Request):
         raise HTTPException(status_code=400, detail="请输入 .epub 文件路径")
     out_dir = os.path.splitext(path)[0] + "_data"
     try:
-        result = _process_epub_to_out_dir(path, out_dir)
-        add_to_books_index(result["book_id"], result["base_dir"], result["title"])
-        return {"success": True, "id": result["book_id"], "directory": result["base_dir"]}
+        result = await asyncio.to_thread(_process_epub_to_out_dir, path, out_dir)
+        _drop_book_cache(result["book_id"], result["base_dir"])
+        registered = await asyncio.to_thread(_register_published_book, result["book_id"],
+                                             result["base_dir"], result["_publication"])
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"导入失败: {e}")
+    if not registered:
+        raise HTTPException(status_code=409, detail="导入后书籍已被移动、替换或删除")
+    return {"success": True, "id": result["book_id"], "directory": result["base_dir"]}
 
-def _create_import_jobs_for_directory(path: str, base_dir: str, sanitize_flag: bool) -> List[str]:
+def _create_import_jobs_for_directory(path: str, base_dir: str, sanitize_flag: bool) -> dict:
     jobs: List[str] = []
-    for root, _, files in os.walk(path):
+    errors = []
+    for root, directories, files in os.walk(path, onerror=lambda exc: errors.append(str(exc))):
+        # 输入路径可能就是书库。另一任务尚未写完的临时转换产物不能当作新书。
+        directories[:] = [name for name in directories
+                          if not name.startswith((".reader3-import-", ".reader3-convert-"))]
         for name in files:
             ext = os.path.splitext(name)[1].lower()
             if ext in SUPPORTED_EXTS:
-                jobs.append(_schedule_import(os.path.join(root, name), base_dir, sanitize_flag))
-    return jobs
+                try:
+                    jobs.append(_schedule_import(os.path.join(root, name), base_dir, sanitize_flag))
+                except Exception as exc:
+                    errors.append(f"{name}：{exc}")
+    if errors and not jobs:
+        raise HTTPException(500, detail="；".join(errors))
+    return {"success": True, "jobs": jobs, "count": len(jobs), "errors": errors}
+
+
+def _import_sanitize(value) -> bool:
+    flag = str(value).strip().lower() if value is not None else ""
+    if flag not in ("", "true", "false", "0", "1", "on", "off"):
+        raise HTTPException(400, detail="sanitize 必须为布尔值")
+    return flag in ("true", "1", "on")
 
 
 @app.post("/api/import/directory")
 async def import_directory(request: Request):
-    data = {}
-    try:
-        data = await request.json()
-    except Exception:
-        data = {}
+    data = await _import_payload(request)
     raw_path = clean_path(data.get("path", ""))
-    sanitize_flag = bool(data.get("sanitize", False))
+    sanitize_flag = _import_sanitize(data.get("sanitize"))
     if not raw_path:
         raise HTTPException(status_code=400, detail="路径不能为空")
     path = os.path.abspath(raw_path)
@@ -1483,201 +1992,334 @@ async def import_directory(request: Request):
         raise HTTPException(status_code=400, detail="路径不存在")
     if not os.path.isdir(path):
         raise HTTPException(status_code=400, detail="请输入目录路径")
-    base_dir = CONFIG.get("book_directories", ["."])[0] if CONFIG.get("book_directories") else "."
-    base_dir = os.path.abspath(base_dir)
-    os.makedirs(base_dir, exist_ok=True)
-    jobs = _create_import_jobs_for_directory(path, base_dir, sanitize_flag)
-    return {"success": True, "jobs": jobs, "count": len(jobs)}
+    base_dir = _import_base_directory()
+    return await asyncio.to_thread(_create_import_jobs_for_directory, path, base_dir, sanitize_flag)
 
-async def _handle_upload_files(files: List[UploadFile], base_dir: str, sanitize_flag: bool) -> List[str]:
+async def _handle_upload_files(files: List[UploadFile], base_dir: str, sanitize_flag: bool) -> dict:
     jobs: List[str] = []
-    chunk_size = 1024 * 1024
+    errors: List[str] = []
+    status_if_empty = 400
     for f in files:
-        try:
-            orig_name = os.path.basename(f.filename)
-            stem, ext = os.path.splitext(orig_name)
-            ext = ext.lower()
-            if ext in SUPPORTED_EXTS:
-                name_base = _sanitize_dir_name(stem) if sanitize_flag else stem
-                if not name_base:
-                    name_base = stem or "book"
-                candidate = name_base + ext
-                target = os.path.join(base_dir, candidate)
-                idx = 1
-                while os.path.exists(target):
-                    candidate = f"{name_base}_{idx}{ext}"
-                    target = os.path.join(base_dir, candidate)
-                    idx += 1
-                with open(target, "wb") as out:
-                    while True:
-                        chunk = await f.read(chunk_size)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                jobs.append(_schedule_import(target, base_dir, sanitize_flag, temp_input=True, display_name=orig_name))
-        except Exception:
+        orig_name = os.path.basename((f.filename or "").replace("\\", "/"))
+        if Path(orig_name).suffix.lower() not in SUPPORTED_EXTS:
+            errors.append(f"{orig_name}：不支持的文件格式")
             continue
-    return jobs
+        upload_dir = None
+        try:
+            upload_dir = Path(tempfile.mkdtemp(prefix="reader3-upload-"))
+            target = upload_dir / orig_name
+            with target.open("xb") as out:
+                while chunk := await f.read(1024 * 1024):
+                    out.write(chunk)
+                if not out.tell():
+                    errors.append(f"{orig_name}：文件为空")
+                    continue
+            jobs.append(_schedule_import(str(target), base_dir, sanitize_flag, temp_input=True, display_name=orig_name))
+            upload_dir = None  # 清理由任务回调接管
+        except Exception as e:
+            errors.append(f"{orig_name}：{e}")
+            status_if_empty = 500
+        finally:
+            if upload_dir is not None:
+                shutil.rmtree(upload_dir, ignore_errors=True)
+    if not jobs:
+        raise HTTPException(status_code=status_if_empty, detail="；".join(errors) or "没有可导入的文件")
+    return {"success": True, "jobs": jobs, "errors": errors}
 
 
 @app.post("/api/import/upload-books")
 async def import_upload_books(files: List[UploadFile] = File(...), sanitize: Optional[str] = Form(None)):
-    base_dir = CONFIG.get("book_directories", ["."])[0] if CONFIG.get("book_directories") else "."
-    base_dir = os.path.abspath(base_dir)
-    os.makedirs(base_dir, exist_ok=True)
-    sanitize_flag = False
-    try:
-        sanitize_flag = bool(sanitize) and str(sanitize).lower() not in ("", "0", "false")
-    except Exception:
-        sanitize_flag = False
-    jobs = await _handle_upload_files(files, base_dir, sanitize_flag)
-    return {"success": True, "jobs": jobs}
+    sanitize_flag = _import_sanitize(sanitize)
+    base_dir = _import_base_directory()
+    return await _handle_upload_files(files, base_dir, sanitize_flag)
 
 @app.post("/api/import/scan-config")
 async def import_scan_config(request: Request):
+    def scan():
+        errors = []
+        candidates = []
+        for directory in _configured_book_directories(_current_config(), errors):
+            try:
+                base = Path(os.path.abspath(directory))
+                candidates.extend(p for p in base.iterdir() if os.path.normcase(p.name).endswith("_data"))
+            except (OSError, ValueError) as exc:
+                errors.append(f"{directory}：{exc}")
+
+        added = []
+        # 先枚举目录，再与删除、恢复互斥地核对每本书并一次性提交，不在源目录创建锁。
+        with _library_lock, file_lock(BOOKS_INDEX_FILE):
+            # 枚举期间可能有其他请求移除了目录，不能用旧扫描结果重新登记。
+            current = {_normp(d) for d in _configured_book_directories(_current_config())}
+            entries = load_books_index()
+            existing = {
+                _book_seen_key(e["id"], e.get("directory", ".")): e
+                for e in entries if isinstance(e.get("id"), str) and isinstance(e.get("directory", "."), str)
+            }
+            new_entries = []
+            changed = False
+            for folder in candidates:
+                if _normp(str(folder.parent)) not in current:
+                    continue
+                try:
+                    if not folder.is_dir():
+                        continue
+                    if not (folder / "book.json").is_file():
+                        raise ValueError("缺少 book.json")
+                    index = read_book_index(folder / "index.json")
+                except (OSError, ValueError) as exc:
+                    errors.append(f"{folder}：{exc}")
+                    continue
+                item = {"id": folder.name, "directory": str(folder.parent)}
+                added.append(item)
+                previous = existing.get(_book_seen_key(folder.name, str(folder.parent)))
+                if previous is None:
+                    new_entries.append({**item, "title": index["title"]})
+                elif previous.get("title") != index["title"] or previous["id"] != folder.name:
+                    previous["id"] = folder.name
+                    previous["title"] = index["title"]
+                    changed = True
+            if new_entries or changed:
+                save_books_index(new_entries + entries)
+        return {"success": True, "added": added, "errors": errors}
+
     try:
-        await request.json()
-    except Exception:
-        pass
-    dirs = CONFIG.get("book_directories", []) or ["."]
-    added = []
-    for d in dirs:
-        try:
-            base_dir = os.path.abspath(d)
-            if not os.path.isdir(base_dir):
-                continue
-            for item in os.listdir(base_dir):
-                full_path = os.path.join(base_dir, item)
-                if item.endswith("_data") and os.path.isdir(full_path):
-                    book_json = os.path.join(full_path, "book.json")
-                    if os.path.exists(book_json):
-                        idx = load_book_index(base_dir, item) or {}
-                        add_to_books_index(item, base_dir, idx.get("title", ""))
-                        added.append({"id": item, "directory": base_dir})
-        except Exception:
-            continue
-    return {"success": True, "added": added}
+        return await asyncio.to_thread(scan)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(500, detail=f"扫描或更新书架索引失败：{exc}") from exc
 
 
 @app.post("/api/import/retry")
 async def import_retry(job_id: str = Query(..., description="要重试的任务ID")):
-    job = IMPORT_JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="导入任务不存在")
-    status = str(job.get("status") or "")
-    if status not in ("error", "skipped"):
-        raise HTTPException(status_code=400, detail="仅错误或已跳过的任务可以重试")
     try:
         _retry_import_job(job_id)
-    except KeyError:
-        raise HTTPException(status_code=404, detail="导入任务不存在")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"重试任务失败: {e}")
     return {"success": True, "job_id": job_id}
 
 @app.get("/api/import/jobs")
 async def list_import_jobs():
-    items = []
-    for jid, j in list(IMPORT_JOBS.items()):
-        info = {k: v for k, v in j.items() if k != "future"}
-        fut = j.get("future")
-        try:
-            info["running"] = bool(fut) and fut.running() and not fut.done()
-        except Exception:
-            info["running"] = False
-        items.append(info)
-    return {"jobs": items}
+    revision = _shelf_revision()
+    with _jobs_lock:
+        items = [j.copy() for j in IMPORT_JOBS.values()]
+    for info in items:
+        fut = info.pop("future", None)
+        # Future 已完成而回调还没有提交书架索引时，仍属正在处理。
+        info["running"] = fut is not None and (fut.running() or fut.done())
+        info["can_retry"] = info["status"] in ("error", "skipped") and os.path.isfile(info.get("file") or "")
+    return {"jobs": items, "library_revision": revision}
 
 # === 备份（回收站） ===
 TRASH_DIR = Path("trash_books")
 TRASH_INDEX = Path("trash_index.json")
 
 def load_trash_index() -> Dict[str, Any]:
-    if TRASH_INDEX.exists():
-        try:
-            with open(TRASH_INDEX, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
+    try:
+        with TRASH_INDEX.open(encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("回收站索引格式错误")
+    return data
 
 def save_trash_index(data: Dict[str, Any]):
-    try:
-        with open(TRASH_INDEX, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"保存回收站索引失败: {e}")
+    write_json_atomic(TRASH_INDEX, data)
 
 def _trash_record_key(base_dir: str, book_id: str) -> str:
     return _normp(base_dir) + "|" + os.path.basename(book_id or "")
 
 
+def _valid_folder_name(name: object) -> bool:
+    return (isinstance(name, str) and name.strip() not in ("", ".", "..")
+            and name == os.path.basename(name) and "\x00" not in name)
+
+
 def _delete_targets_from_payload(data: dict) -> List[dict]:
-    books = data.get("books")
-    if isinstance(books, list):
-        items = []
-        for item in books:
-            if isinstance(item, str):
-                items.append({"id": item, "directory": ""})
-            elif isinstance(item, dict) and item.get("id"):
-                items.append({"id": str(item.get("id")), "directory": str(item.get("directory") or "")})
-        return items
-    return [{"id": str(i), "directory": ""} for i in (data.get("ids") or []) if isinstance(i, str)]
+    books = data.get("books", data.get("ids")) if isinstance(data, dict) else None
+    if not isinstance(books, list) or not books:
+        raise HTTPException(400, detail="请提供要删除的书籍列表")
+    targets = []
+    for item in books:
+        if isinstance(item, str):
+            item = {"id": item}
+        if not isinstance(item, dict) or not _valid_folder_name(item.get("id")):
+            raise HTTPException(400, detail="书籍 ID 无效")
+        directory = item.get("directory", "")
+        if not isinstance(directory, str) or (directory and not _directory_path(directory)):
+            raise HTTPException(400, detail="书籍目录无效")
+        revision = item.get("revision")
+        if revision is not None and not isinstance(revision, str):
+            raise HTTPException(400, detail="书籍版本无效")
+        targets.append({"id": item["id"], "directory": directory, "revision": revision})
+    return targets
+
+
+@contextmanager
+def _locked_trash():
+    try:
+        with _library_lock, file_lock(BOOKS_INDEX_FILE):
+            yield
+    except (OSError, ValueError) as exc:
+        raise HTTPException(500, detail=f"备份区读写失败：{exc}") from exc
 
 
 @app.post("/api/books/delete")
 async def delete_books(request: Request):
     try:
         data = await request.json()
-    except Exception:
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    TRASH_DIR.mkdir(exist_ok=True)
+    except ValueError as exc:
+        raise HTTPException(400, detail="删除参数格式错误") from exc
+    targets = _delete_targets_from_payload(data)
+    removed = []
+    errors = []
+    status = 404
+    with _locked_trash():
+        # 先定位整批目标再移动。重复的旧版 ID 不能在移走第一本后匹配到另一目录。
+        directories = []
+        if any(not t["directory"] for t in targets):
+            _current_config()
+            directories = get_book_directories()
+        resolved = {}
+        for item in targets:
+            bid = item["id"]
+            base_dir = _resolve_preferred_dir(item["directory"])
+            if not base_dir:
+                matches = [d for d in directories if (Path(d) / bid / "book.json").is_file()]
+                if len(matches) != 1:
+                    if matches:
+                        status = 409
+                        errors.append(f"{bid} 存在多个副本，请指定书籍目录")
+                    else:
+                        errors.append(f"{bid} 未找到")
+                    continue
+                base_dir = matches[0]
+            key = _normp(os.path.join(base_dir, bid))
+            if key in resolved and resolved[key][2] != item["revision"]:
+                raise HTTPException(409, detail="同一本书的版本不一致，请刷新书架")
+            resolved[key] = (base_dir, bid, item["revision"])
+
+        for base_dir, bid, revision in resolved.values():
+            try:
+                if not Path(base_dir).is_dir():
+                    errors.append(f"{bid} 在 {base_dir} 未找到")
+                    continue
+                with file_lock(Path(base_dir) / ".reader3-import"):
+                    book_path = Path(base_dir) / bid / "book.json"
+                    if not book_path.is_file():
+                        errors.append(f"{bid} 在 {base_dir} 未找到")
+                        continue
+                    if revision is not None and (revision == "missing" or revision != _file_revision(book_path)):
+                        status = 409
+                        errors.append(f"{bid} 已更换，请核对书架后再删除")
+                        continue
+                    TRASH_DIR.mkdir(exist_ok=True)
+                    _move_book_to_trash(base_dir, _disk_book_id(bid, base_dir))
+                removed.append(bid)
+            except (OSError, ValueError) as exc:
+                status = 500
+                errors.append(f"{bid}（{base_dir}）移入备份区失败：{exc}")
+    if errors and not removed:
+        raise HTTPException(status, detail="；".join(errors))
+    return {"success": not errors, "removed": removed, "errors": errors}
+
+
+def _same_volume(src: Path, dst: Path) -> bool:
+    return src.stat().st_dev == dst.parent.stat().st_dev
+
+
+@contextmanager
+def _stage_book_transfer(src: Path, dst: Path):
+    """同卷只做目录改名。跨卷先复制到目标卷的临时目录，原书保持完整。"""
+    if src.is_symlink() or src.resolve() != src.parent.resolve() / src.name:
+        raise ValueError("书籍目录是链接，不能移动")
+    if _same_volume(src, dst):
+        yield src
+        return
+    with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".reader3-transfer-") as work:
+        staged = Path(work) / "book"
+        shutil.copytree(src, staged, symlinks=True)
+        yield staged
+
+
+def _verify_transfer(source: Path, target: Path) -> None:
+    if set(os.listdir(source)) != set(os.listdir(target)):
+        raise ValueError("跨卷复制时书籍文件列表发生变化")
+    for original in source.iterdir():
+        copied = target / original.name
+        if original.is_symlink() or copied.is_symlink():
+            valid = original.is_symlink() and copied.is_symlink() and os.readlink(original) == os.readlink(copied)
+        elif original.is_dir() and copied.is_dir():
+            _verify_transfer(original, copied)
+            continue
+        else:
+            valid = filecmp.cmp(original, copied, shallow=False)
+        if not valid:
+            raise ValueError(f"跨卷复制校验失败：{original.name}")
+
+
+@contextmanager
+def _publish_book_transfer(src: Path, dst: Path, staged: Path):
+    """两边的提交和回滚只用卷内改名，索引提交后才清理源卷副本。"""
+    if os.path.lexists(dst):
+        raise FileExistsError(f"目标已存在：{dst}")
+    staged.rename(dst)
+    retired = None
+    try:
+        if staged != src:
+            retired = src.rename(src.with_name(".reader3-moved-" + uuid.uuid4().hex))
+            _verify_transfer(retired, dst)
+        yield
+    except BaseException:
+        if retired is not None:
+            retired.rename(src)
+        dst.rename(staged)
+        raise
+    if retired is not None:
+        shutil.rmtree(retired, ignore_errors=True)
+
+
+def _move_book_to_trash(base_dir: str, book_id: str) -> None:
+    src = Path(base_dir) / book_id
+    index = load_book_index(base_dir, book_id)
+    if not index:
+        raise ValueError("书籍索引缺失或损坏，已保留原书")
     trash = load_trash_index()
     entries = load_books_index()
-    removed = []
-    for item in _delete_targets_from_payload(data):
-        bid = item.get("id") or ""
-        preferred = item.get("directory") or ""
-        safe_id = os.path.basename(bid)
-        if not safe_id:
-            continue
+    key = _trash_record_key(base_dir, book_id)
+    dst = TRASH_DIR / book_id
+    # 已登记但暂时缺失的目录名仍归旧记录所有，不能交给另一书架的同名书。
+    reserved = {os.path.normcase(str(info.get("folder") or old_key))
+                for old_key, info in trash.items() if isinstance(info, dict)}
+    while key in trash or os.path.lexists(dst) or os.path.normcase(dst.name) in reserved:
+        suffix = uuid.uuid4().hex[:8]
+        key = f"{_trash_record_key(base_dir, book_id)}|{suffix}"
+        dst = TRASH_DIR / f"{fit_import_stem(book_id)}__{suffix}"
+    record = {"id": book_id, "original_dir": base_dir, "title": index.get("title") or book_id, "folder": dst.name}
+    fields, remaining = split_book_entries(entries, book_id, base_dir)
+    if fields:
+        record["extra_fields"] = fields
+
+    # 先登记目标，避免移动成功后找不到备份。写盘失败时按相反顺序回滚。
+    with _stage_book_transfer(src, dst) as staged:
+        record["folder_id"] = list(file_version(staged)[:2])
+        save_trash_index({**trash, key: record})
         try:
-            base_dir = get_book_base_dir(safe_id, preferred or None, fallback=not bool(preferred))
-            if not base_dir:
-                continue
-            src = Path(base_dir) / safe_id
-            if src.is_dir():
-                dst_name = safe_id
-                dst = TRASH_DIR / dst_name
-                if dst.exists():
-                    dst_name = f"{safe_id}__{uuid.uuid4().hex[:8]}"
-                    dst = TRASH_DIR / dst_name
-                shutil.move(str(src), str(dst))
-                target_dir = _normp(base_dir)
-                entries = [
-                    e for e in entries
-                    if not (e.get("id") == safe_id and _normp(e.get("directory", "")) == target_dir)
-                ]
-                save_books_index(entries)
-                index = load_book_index(base_dir, safe_id) or {}
-                trash[_trash_record_key(base_dir, safe_id)] = {
-                    "id": safe_id,
-                    "original_dir": base_dir,
-                    "title": index.get("title") or safe_id,
-                    "folder": dst_name,
-                }
-                removed.append(safe_id)
-                _drop_book_cache(safe_id, base_dir)
-        except Exception as e:
-            print(f"删除 {bid} 失败: {e}")
-    save_trash_index(trash)
-    return {"success": True, "removed": removed}
+            with _publish_book_transfer(src, dst, staged):
+                if remaining != entries:
+                    save_books_index(remaining)
+        except (OSError, ValueError):
+            if src.exists():
+                save_trash_index(trash)
+            raise
+    _drop_book_cache(book_id, base_dir)
 
 @app.get("/api/books/trash")
 async def list_trash():
-    trash = load_trash_index()
+    with _locked_trash():
+        trash = load_trash_index()
+        revision = _file_revision(TRASH_INDEX)
     items = []
     for key, info in trash.items():
         if not isinstance(info, dict):
@@ -1689,109 +2331,152 @@ async def list_trash():
             "original_dir": info.get("original_dir") or "",
             "folder": info.get("folder") or key,
         })
-    return {"items": items}
+    return {"items": items, "revision": revision}
+
+
+def _check_trash_revision(revision: Optional[str]) -> None:
+    # 与读取和修改索引共用书架锁。兼容未传入版本的旧客户端。
+    if revision is not None and revision != _file_revision(TRASH_INDEX):
+        raise HTTPException(409, detail="备份区已变更，请核对最新列表后重试")
+
+def _trash_folder(key: str, info: dict) -> Path:
+    name = info.get("folder") or key
+    if not _valid_folder_name(name):
+        raise ValueError("备份目录名无效")
+    folder = TRASH_DIR / name
+    if folder.is_symlink() or folder.resolve() != TRASH_DIR.resolve() / name:
+        raise ValueError("备份目录已变更")
+    if "folder_id" in info and folder.exists() and info["folder_id"] != list(file_version(folder)[:2]):
+        raise ValueError("备份目录已被替换，已保留现有文件")
+    return folder
+
 
 def _available_restore_dir(path: Path) -> Path:
-    """选一个还不存在的目录。目标已存在时不能直接 move，否则会挪进那个目录里面。"""
-    if not path.exists():
+    """重名时仍保留 _data 后缀，目录扫描才能识别恢复的书籍。"""
+    if not os.path.lexists(path):
         return path
-    for n in range(2, 1000):
-        cand = path.with_name(f"{path.name}_{n}")
-        if not cand.exists():
+    stem = path.name[:-5] if os.path.normcase(path.name).endswith("_data") else path.name
+    stem = fit_import_stem(stem)
+    for n in range(1, 1000):
+        suffix = "" if n == 1 else f"_{n}"
+        cand = path.with_name(f"{stem}_restored{suffix}_data")
+        if not os.path.lexists(cand):
             return cand
     raise HTTPException(status_code=409, detail="恢复目录已存在")
 
 
 @app.post("/api/books/trash/restore")
-async def restore_trash(id: str = Body(..., embed=True)):
-    trash = load_trash_index()
-    info = trash.get(id)
-    if not isinstance(info, dict):
-        raise HTTPException(status_code=404, detail="未找到备份项")
-    folder = info.get("folder") or id
-    src = TRASH_DIR / folder
-    if not src.is_dir():
-        raise HTTPException(status_code=404, detail="备份目录不存在")
-    base_dir = info.get("original_dir", ".")
-    book_name = info.get("id") or os.path.basename(folder)
-    dst = Path(base_dir) / book_name
-    if dst.exists():
-        dst = _available_restore_dir(Path(base_dir) / f"{book_name}_restored")
-    shutil.move(str(src), str(dst))
-    add_to_books_index(dst.name, str(Path(base_dir).absolute()), info.get("title", ""))
-    trash.pop(id, None)
-    save_trash_index(trash)
-    return {"success": True}
+async def restore_trash(id: str = Body(..., embed=True), revision: Optional[str] = None):
+    # 读取备份和选择恢复路径也必须在同一个锁内，防止同时恢复时选中相同的目标。
+    with _locked_trash():
+        _check_trash_revision(revision)
+        trash = load_trash_index()
+        info = trash.get(id)
+        if not isinstance(info, dict):
+            raise HTTPException(status_code=404, detail="未找到备份项")
+        src = _trash_folder(id, info)
+        if not src.is_dir():
+            raise HTTPException(status_code=404, detail="备份目录不存在")
+        index = load_book_index(str(TRASH_DIR), src.name)
+        if not index or not (src / "book.json").is_file():
+            raise HTTPException(409, detail="书籍文件或索引不完整，已保留备份")
+        base_dir = info.get("original_dir", ".")
+        book_name = info.get("id") or src.name
+        if not _valid_folder_name(book_name) or not isinstance(base_dir, str) or not base_dir.strip():
+            raise HTTPException(409, detail="原书籍目录无效，已保留备份")
+        try:
+            library = Path(base_dir)
+            library.mkdir(parents=True, exist_ok=True)
+            with file_lock(library / ".reader3-import"):
+                dst = _available_restore_dir(library / book_name)
+                entries = load_books_index()
+                had_index = Path(BOOKS_INDEX_FILE).exists()
+                fields = info.get("extra_fields", {})
+                if not isinstance(fields, dict):
+                    raise HTTPException(409, detail="备份索引字段无效，已保留备份")
+                if dst.name != book_name and "progress_origin" not in fields:
+                    # 旧书与新书同时占用一个名称时，只有能区分双方才可沿用旧进度。
+                    original = load_book_index(str(library), book_name) or {}
+                    if index.get("progress_id") != original.get("progress_id"):
+                        fields = {**fields, "progress_origin": {
+                            "id": book_name, "progress_id": index.get("progress_id", "")
+                        }}
+                with _stage_book_transfer(src, dst) as staged:
+                    add_to_books_index(dst.name, str(library.absolute()), index["title"], extra_fields=fields)
+                    try:
+                        with _publish_book_transfer(src, dst, staged):
+                            trash.pop(id)
+                            save_trash_index(trash)
+                    except (OSError, ValueError):
+                        if src.exists():
+                            _rollback_books_index(entries, had_index=had_index)
+                        raise
+        except (OSError, ValueError) as exc:
+            raise HTTPException(500, detail=f"恢复 {book_name} 失败: {exc}") from exc
+    return {"success": True, "id": dst.name, "directory": str(library.absolute())}
 
 @app.post("/api/books/trash/clear")
-async def clear_trash():
-    if TRASH_DIR.exists():
-        for item in TRASH_DIR.iterdir():
-            if item.is_dir():
-                shutil.rmtree(item, ignore_errors=True)
-            else:
-                try:
-                    item.unlink()
-                except Exception:
-                    pass
-    save_trash_index({})
+async def clear_trash(revision: Optional[str] = None):
+    with _locked_trash():
+        _check_trash_revision(revision)
+        trash = load_trash_index()
+        if not trash:
+            return {"success": True}
+        # 删除不可逆，先验证索引可原子写入。只操作已登记的备份，保留未登记内容。
+        save_trash_index(trash)
+        failures = []
+        remaining = {}
+        for key, info in trash.items():
+            try:
+                if not isinstance(info, dict):
+                    raise ValueError("备份记录无效")
+                item = _trash_folder(key, info)
+                if item.exists():
+                    shutil.rmtree(item)
+            except (OSError, ValueError) as exc:
+                remaining[key] = info
+                failures.append(f"{key}（{exc}）")
+        if remaining != trash:
+            save_trash_index(remaining)
+    if failures:
+        raise HTTPException(500, detail=f"无法清除备份项: {', '.join(failures)}")
     return {"success": True}
 
 
 # === GPT-SoVITS 代理 API (避免跨域问题) ===
 
+def _trained_models(base: Path, engine: str, extension: str) -> list:
+    models = []
+    for suffix in ("", "_v2", "_v2Pro", "_v2ProPlus", "_v3", "_v4"):
+        directory = base / f"{engine}_weights{suffix}"
+        try:
+            files = sorted(directory.iterdir(), key=lambda item: item.name.casefold())
+        except FileNotFoundError:
+            continue
+        for file in files:
+            if file.suffix.lower() == extension and file.is_file():
+                # 保留相对路径，语音服务和阅读器可能使用不同的工作目录。
+                models.append({"name": f"[{directory.name}] {file.name}", "path": file.relative_to(base).as_posix()})
+    return models
+
+
+def _scan_trained_models(model_dir: str) -> dict:
+    base = Path(clean_path(model_dir) or ".")
+    if not base.is_dir():
+        raise HTTPException(400, detail="阅读器无法访问模型扫描目录，请检查路径")
+    return {
+        "gpt_models": _trained_models(base, "GPT", ".ckpt"),
+        "sovits_models": _trained_models(base, "SoVITS", ".pth"),
+    }
+
+
 @app.get("/api/gptsovits/models")
 async def get_gptsovits_models(model_dir: str = Query(".", description="模型扫描根目录")):
     """获取 GPT-SoVITS 训练模型列表"""
-    gpt_models = []
-    sovits_models = []
-    
-    # 清理路径
-    base_dir = clean_path(model_dir) if model_dir else "."
-    
-    # GPT 模型目录
-    gpt_dirs = [
-        "GPT_weights", "GPT_weights_v2", "GPT_weights_v2Pro", 
-        "GPT_weights_v2ProPlus", "GPT_weights_v3", "GPT_weights_v4"
-    ]
-    
-    # SoVITS 模型目录
-    sovits_dirs = [
-        "SoVITS_weights", "SoVITS_weights_v2", "SoVITS_weights_v2Pro",
-        "SoVITS_weights_v2ProPlus", "SoVITS_weights_v3", "SoVITS_weights_v4"
-    ]
-    
     try:
-        # 扫描 GPT 模型
-        for gpt_dir in gpt_dirs:
-            full_dir = os.path.join(base_dir, gpt_dir)
-            if os.path.isdir(full_dir):
-                for f in os.listdir(full_dir):
-                    if f.endswith('.ckpt'):
-                        rel_path = f"{gpt_dir}/{f}"
-                        gpt_models.append({
-                            "name": f"[{gpt_dir}] {f}",
-                            "path": rel_path
-                        })
-        
-        # 扫描 SoVITS 模型
-        for sovits_dir in sovits_dirs:
-            full_dir = os.path.join(base_dir, sovits_dir)
-            if os.path.isdir(full_dir):
-                for f in os.listdir(full_dir):
-                    if f.endswith('.pth'):
-                        rel_path = f"{sovits_dir}/{f}"
-                        sovits_models.append({
-                            "name": f"[{sovits_dir}] {f}",
-                            "path": rel_path
-                        })
-                        
-        print(f"从 {base_dir} 扫描到 {len(gpt_models)} 个 GPT 模型, {len(sovits_models)} 个 SoVITS 模型")
-                        
-    except Exception as e:
-        print(f"扫描模型目录失败: {e}")
-    
-    return {"gpt_models": gpt_models, "sovits_models": sovits_models}
+        return await asyncio.to_thread(_scan_trained_models, model_dir)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(400, detail=f"扫描模型目录失败：{exc}") from exc
 
 
 # 全局 HTTP 客户端（复用连接，限制最大连接数防止耗尽资源）
@@ -1807,16 +2492,17 @@ HTTP_CLIENT = httpx.AsyncClient(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    yield
     try:
-        flush_reading_progress()
-    except Exception as e:
-        print(f"退出前保存朗读进度失败: {e}")
-    try:
-        await HTTP_CLIENT.aclose()
-        print("✅ 已关闭全局 HTTP 客户端连接池")
-    except Exception as e:
-        print(f"⚠️ 关闭 HTTP 客户端失败: {e}")
+        yield
+    finally:
+        try:
+            flush_reading_progress()
+        except Exception as e:
+            print(f"退出前保存朗读进度失败: {e}")
+        try:
+            await asyncio.to_thread(_shutdown_imports)
+        finally:
+            await HTTP_CLIENT.aclose()
 
 app.router.lifespan_context = lifespan
 
@@ -1825,29 +2511,54 @@ async def vite_client_stub():
     return Response(content="", media_type="application/javascript")
 
 
+async def _gptsovits_command(api_url: str, endpoint: str, params: dict):
+    base = api_url.strip().rstrip("/")
+    if not base:
+        raise HTTPException(400, detail="GPT-SoVITS API 地址不能为空")
+    if "weights_path" in params:
+        params["weights_path"] = clean_path(params["weights_path"])
+        if not params["weights_path"]:
+            raise HTTPException(400, detail="模型路径不能为空")
+    try:
+        response = await HTTP_CLIENT.get(
+            f"{base}/{endpoint}", params=params, timeout=10.0 if endpoint == "control" else 300.0
+        )
+    except (httpx.InvalidURL, httpx.UnsupportedProtocol) as exc:
+        raise HTTPException(400, detail="GPT-SoVITS API 地址无效") from exc
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, detail="GPT-SoVITS 请求超时") from exc
+    except httpx.ConnectError as exc:
+        raise HTTPException(503, detail="无法连接到 GPT-SoVITS 服务") from exc
+    except httpx.RequestError as exc:
+        raise HTTPException(502, detail=f"GPT-SoVITS 请求失败：{exc}") from exc
+
+    # api_v2 的控制命令允许空响应，权重切换返回 success 或 {"message": "success"}。
+    try:
+        data = response.json()
+    except ValueError:
+        data = response.text.strip()
+    if isinstance(data, dict):
+        message = data.get("message") or data.get("detail")
+        error = data.get("Exception") or data.get("error")
+        confirmed = data.get("success", str(message).lower() in ("success", "ok")) is True and not error
+        if error:
+            message = f"{message}：{error}" if message else str(error)
+    else:
+        message = data if isinstance(data, str) else ""
+        confirmed = message.lower() in ("success", "ok") or (endpoint == "control" and data in (None, ""))
+    if not response.is_success or not confirmed:
+        status = response.status_code if response.is_error else 502
+        raise HTTPException(status, detail=str(message)[:500] if message else "GPT-SoVITS 未确认命令成功")
+
+
 @app.get("/api/gptsovits/set_gpt_weights")
 async def set_gpt_weights(
     api_url: str = Query("http://127.0.0.1:9880"),
     weights_path: str = Query(..., description="GPT 模型路径")
 ):
     """切换 GPT 模型 (代理请求避免跨域)"""
-    try:
-        resp = await HTTP_CLIENT.get(
-            f"{api_url}/set_gpt_weights",
-            params={"weights_path": weights_path}
-        )
-        if resp.status_code == 200:
-            return {"success": True, "message": "GPT 模型切换成功"}
-        else:
-            try:
-                data = resp.json()
-                return {"success": False, "message": data.get("message", "切换失败")}
-            except Exception:
-                return {"success": False, "message": resp.text}
-    except httpx.ConnectError:
-        raise HTTPException(status_code=503, detail="无法连接到 GPT-SoVITS 服务")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    await _gptsovits_command(api_url, "set_gpt_weights", {"weights_path": weights_path})
+    return {"success": True, "message": "GPT 模型切换成功"}
 
 
 @app.get("/api/gptsovits/set_sovits_weights")
@@ -1856,23 +2567,8 @@ async def set_sovits_weights(
     weights_path: str = Query(..., description="SoVITS 模型路径")
 ):
     """切换 SoVITS 模型 (代理请求避免跨域)"""
-    try:
-        resp = await HTTP_CLIENT.get(
-            f"{api_url}/set_sovits_weights",
-            params={"weights_path": weights_path}
-        )
-        if resp.status_code == 200:
-            return {"success": True, "message": "SoVITS 模型切换成功"}
-        else:
-            try:
-                data = resp.json()
-                return {"success": False, "message": data.get("message", "切换失败")}
-            except Exception:
-                return {"success": False, "message": resp.text}
-    except httpx.ConnectError:
-        raise HTTPException(status_code=503, detail="无法连接到 GPT-SoVITS 服务")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    await _gptsovits_command(api_url, "set_sovits_weights", {"weights_path": weights_path})
+    return {"success": True, "message": "SoVITS 模型切换成功"}
 
 
 @app.get("/api/gptsovits/control")
@@ -1881,82 +2577,39 @@ async def gptsovits_control(
     command: str = Query(..., description="命令: restart/exit")
 ):
     """GPT-SoVITS 服务控制 (代理请求避免跨域)"""
-    try:
-        resp = await HTTP_CLIENT.get(f"{api_url}/control", params={"command": command}, timeout=10.0)
-        if 200 <= resp.status_code < 300:
-            return {"success": True}
-        try:
-            data = resp.json()
-            msg = data.get("message") or resp.text or "控制请求失败"
-        except Exception:
-            msg = resp.text or "控制请求失败"
-        return {"success": False, "message": msg}
-    except httpx.ConnectError:
-        return {"success": False, "message": "无法连接到 GPT-SoVITS 服务"}
-    except Exception as e:
-        return {"success": False, "message": str(e)}
+    if command not in ("restart", "exit"):
+        raise HTTPException(400, detail="命令必须为 restart 或 exit")
+    await _gptsovits_command(api_url, "control", {"command": command})
+    return {"success": True}
 
 
 # === Index-TTS 代理 API ===
 
 @app.get("/api/indextts/uploaded_audios")
 async def indextts_uploaded_audios(api_url: str = Query(..., description="IndexTTS2 API 地址")):
-    """获取 IndexTTS 已上传的参考音频列表"""
-    try:
-        api_url = api_url.rstrip("/")
-        resp = await HTTP_CLIENT.get(f"{api_url}/uploaded_audios", timeout=10.0)
-        if resp.status_code == 200:
-            return resp.json()
-        return []
-    except Exception:
-        return []
+    return await _index_management(api_url, "GET", "uploaded_audios")
+
 
 @app.get("/api/indextts/presets")
 async def indextts_list_presets(api_url: str = Query(..., description="IndexTTS2 API 地址")):
-    """获取 IndexTTS 预设列表"""
-    try:
-        api_url = api_url.rstrip("/")
-        resp = await HTTP_CLIENT.get(f"{api_url}/presets", timeout=10.0)
-        if resp.status_code == 200:
-            return resp.json()
-        return []
-    except Exception:
-        return []
+    return await _index_management(api_url, "GET", "presets")
+
 
 @app.post("/api/indextts/presets")
 async def indextts_save_preset(
-    request: Request,
+    preset: dict = Body(...),
     api_url: str = Query(..., description="IndexTTS2 API 地址")
 ):
-    """保存 IndexTTS 预设"""
-    try:
-        api_url = api_url.rstrip("/")
-        body = await request.json()
-        resp = await HTTP_CLIENT.post(f"{api_url}/presets", json=body, timeout=10.0)
-        if resp.status_code == 200:
-            return resp.json()
-        raise HTTPException(status_code=resp.status_code, detail=resp.text)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    return await _index_management(api_url, "POST", "presets", json=preset)
+
 
 @app.delete("/api/indextts/presets/{name}")
 async def indextts_delete_preset(
     name: str,
     api_url: str = Query(..., description="IndexTTS2 API 地址")
 ):
-    """删除 IndexTTS 预设"""
-    try:
-        api_url = api_url.rstrip("/")
-        resp = await HTTP_CLIENT.delete(f"{api_url}/presets/{name}", timeout=10.0)
-        if resp.status_code == 200:
-            return resp.json()
-        raise HTTPException(status_code=resp.status_code, detail=resp.text)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    return await _index_management(api_url, "DELETE", "presets/" + quote(name, safe=""))
+
 
 @app.get("/api/indextts/control")
 async def indextts_control(
@@ -1983,14 +2636,7 @@ async def indextts_control(
 @app.get("/api/indextts/projects")
 async def indextts_projects(api_url: str = Query(..., description="IndexTTS2 API 地址")):
     """获取 IndexTTS 项目列表"""
-    try:
-        api_url = api_url.rstrip("/")
-        resp = await HTTP_CLIENT.get(f"{api_url}/projects", timeout=10.0)
-        if resp.status_code == 200:
-            return resp.json()
-        return []
-    except Exception:
-        return []
+    return await _index_management(api_url, "GET", "projects")
 
 
 # === TTS API ===
@@ -2057,7 +2703,7 @@ async def tts_speak(
     volume: Optional[str] = Query(None, description="Edge TTS 音量"),
     pitch: Optional[str] = Query(None, description="Edge TTS 音调"),
     api_url: Optional[str] = Query(None, description="GPT-SoVITS/Index-TTS API 地址"),
-    method: Optional[str] = Query("POST", description="请求方式: GET/POST"),
+    method: Optional[str] = Query(None, description="请求方式: GET/POST"),
     ref_audio_path: Optional[str] = Query(None, description="参考音频路径"),
     prompt_text: Optional[str] = Query(None, description="参考音频文本"),
     prompt_lang: Optional[str] = Query(None, description="参考音频语言"),
@@ -2093,18 +2739,22 @@ async def tts_speak(
     bucket_threshold: Optional[float] = Query(None, description="IndexTTS2 分桶阈值"),
     max_mel_tokens: Optional[int] = Query(None, description="IndexTTS2 最大 mel token 数"),
 ):
-    tts_config = CONFIG.get("tts", {})
+    tts_config = _current_config().get("tts", {})
     handler = TTS_HANDLERS.get(engine)
     if handler is None:
         _raise_tts_http_error(400, "UNSUPPORTED_TTS_ENGINE", f"不支持的 TTS 引擎: {engine}")
     
     # 解析 emo_vector JSON 字符串
     parsed_emo_vector = None
-    if emo_vector:
+    if engine == "indextts" and emo_vector:
         try:
             parsed_emo_vector = json.loads(emo_vector)
-        except (json.JSONDecodeError, TypeError):
-            pass
+            if not isinstance(parsed_emo_vector, list) or not all(
+                type(value) in (int, float) and math.isfinite(value) for value in parsed_emo_vector
+            ):
+                raise ValueError
+        except (ValueError, TypeError, OverflowError):
+            _raise_tts_http_error(422, "INDEXTTS_INVALID_EMO_VECTOR", "情感向量必须是 JSON 数字数组")
 
     return await handler(
         text,
@@ -2205,6 +2855,111 @@ async def tts_edge(text: str, config: dict):
     return StreamingResponse(iterfile(), media_type="audio/mpeg")
 
 
+def _gpt_upstream_error(response: httpx.Response) -> None:
+    """区分需要修改设置的异常和可以重试的服务异常。"""
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    detail = response.text[:500]
+    if isinstance(data, dict):
+        detail = str(data.get("Exception") or data.get("detail") or data.get("message") or detail)[:500]
+    status = response.status_code if response.is_client_error else 502
+    reason = detail.lower()
+    if ("ref_audio_path" in reason or "reference audio" in reason or "参考音频" in reason
+            or ("not exists" in reason and any(ext in reason for ext in REFERENCE_AUDIO_EXTS))):
+        _raise_tts_http_error(status, "GPTSOVITS_REFERENCE_ERROR",
+                              "请检查参考音频。路径必须能在运行 GPT-SoVITS 的机器上读取，端口转发不会同步文件。" + detail)
+    if "nonetype" in reason and "model" in reason:
+        _raise_tts_http_error(502, "GPTSOVITS_MODEL_ERROR",
+                              "GPT-SoVITS 模型不可用，请检查语音服务的模型加载状态和推理日志。" + detail)
+    code = "GPTSOVITS_CONFIG_ERROR" if status in (404, 405, 422) or "not supported" in reason else "GPTSOVITS_HTTP_ERROR"
+    _raise_tts_http_error(status, code, f"GPT-SoVITS 请求失败: {detail}")
+
+
+def _gpt_possible_error_frame(data: bytes) -> bool:
+    # 部分 GPT-SoVITS 版本在推理异常时先返回 1 秒 16 kHz 单声道静音，再抛出异常。
+    return (46 <= len(data) <= 32044 and data[36:40] == b"data"
+            and int.from_bytes(data[22:24], "little") == 1
+            and int.from_bytes(data[24:28], "little") == 16000
+            and int.from_bytes(data[34:36], "little") == 16 and not any(data[44:]))
+
+
+def _validate_gpt_audio(data: bytes, media: str, *, complete: bool):
+    if not data or (media == "wav" and (
+            len(data) < 46 or data[:4] != b"RIFF" or data[8:12] != b"WAVE"
+            or (complete and not _audio_media_type(data[:44], len(data))))):
+        _raise_tts_http_error(502, "GPTSOVITS_BAD_AUDIO", "GPT-SoVITS 返回的音频为空、格式错误或不完整")
+    if media == "wav" and len(data) == 32044 and _gpt_possible_error_frame(data):
+        _raise_tts_http_error(502, "GPTSOVITS_MODEL_ERROR",
+                              "GPT-SoVITS 只返回了 1 秒静音，请检查语音服务的推理日志")
+
+
+class _GPTAudioStream(StreamingResponse):
+    """转交上游流的所有权。下游连接提前关闭或发送失败时也释放上游。"""
+    def __init__(self, response, first, chunks, **kwargs):
+        self.upstream = response
+
+        async def audio():
+            yield first
+            async for chunk in chunks:
+                yield chunk
+
+        super().__init__(audio(), **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.upstream.aclose()
+
+
+async def _gpt_audio_request(url, method, params):
+    streaming = params["streaming_mode"]
+    media = params["media_type"]
+    payload = {"params": params} if method == "GET" else {"json": params}
+    request = HTTP_CLIENT.build_request(method, url, **payload)
+    response = await HTTP_CLIENT.send(request, stream=streaming)
+    try:
+        if not response.is_success:
+            await response.aread()
+            _gpt_upstream_error(response)
+        mime = response.headers.get("content-type", "").lower().split(";")[0].strip()
+        if mime and not mime.startswith("audio/") and mime != "application/octet-stream":
+            _raise_tts_http_error(502, "GPTSOVITS_BAD_AUDIO", "GPT-SoVITS 未返回音频，请检查服务地址和模型状态")
+        headers = {}
+        if rate := response.headers.get("x-audio-sample-rate"):
+            headers["X-Audio-Sample-Rate"] = rate
+        if not streaming:
+            _validate_gpt_audio(response.content, media, complete=True)
+            return Response(response.content, media_type=f"audio/{media}", headers=headers)
+
+        # HTTP 200 可能先于模型推理结果到达。发出浏览器响应头前，至少等到首个采样。
+        chunks = response.aiter_bytes()
+        first = bytearray()
+        try:
+            async for chunk in chunks:
+                first.extend(chunk)
+                if media != "wav" or (len(first) >= 46 and not _gpt_possible_error_frame(first)):
+                    break
+        except httpx.RemoteProtocolError:
+            if media != "wav":
+                raise
+            if len(first) >= 46:
+                _validate_gpt_audio(first, media, complete=False)
+            # 旧版服务的生成器可能在第一段前直接断开。仅在尚未播出时用完整响应取回音频或具体错误。
+            await response.aclose()
+            return await _gpt_audio_request(url, method, {**params, "streaming_mode": False})
+        _validate_gpt_audio(first, media, complete=False)
+        headers["X-TTS-Streaming"] = "1"
+        result = _GPTAudioStream(response, bytes(first), chunks, media_type=f"audio/{media}", headers=headers)
+        response = None  # 已移交给 _GPTAudioStream
+        return result
+    finally:
+        if response is not None:
+            await response.aclose()
+
+
 async def tts_gptsovits(text: str, config: dict):
     """GPT-SoVITS TTS
     
@@ -2232,13 +2987,15 @@ async def tts_gptsovits(text: str, config: dict):
     - sample_steps: 采样步数 V3 (默认 32)
     - super_sampling: 超采样 V3 (默认 False)
     """
-    api_url = config.get("api_url", "http://127.0.0.1:9880")
-    method = config.get("method", "POST").upper()
+    api_url = (config.get("api_url", "http://127.0.0.1:9880") or "").strip().rstrip("/")
+    method = (config.get("method") or "POST").strip().upper()
     streaming_mode = config.get("streaming_mode", False)
-    
-    # 流式模式时强制使用 raw 格式，因为流式 WAV 的头部长度不正确
-    # 非流式模式使用 wav 格式，浏览器可以直接播放
-    media_type = "raw" if streaming_mode else config.get("media_type", "wav")
+    if method not in ("GET", "POST") or not api_url.lower().startswith(("http://", "https://")):
+        _raise_tts_http_error(400, "GPTSOVITS_CONFIG_ERROR", "请检查 GPT-SoVITS 服务地址和请求方式")
+    # 保留旧调用方默认的 raw 流，阅读器显式请求带采样率的 WAV。
+    media_type = config.get("media_type") or ("raw" if streaming_mode else "wav")
+    if media_type not in ("raw", "wav", "aac", "ogg"):
+        _raise_tts_http_error(400, "GPTSOVITS_CONFIG_ERROR", "不支持的 GPT-SoVITS 输出格式")
     
     # 构建请求参数
     params = {
@@ -2250,9 +3007,10 @@ async def tts_gptsovits(text: str, config: dict):
     }
     
     # 必需参数：参考音频
-    ref_audio = config.get("ref_audio_path", "")
-    if ref_audio:
-        params["ref_audio_path"] = ref_audio
+    ref_audio = clean_path(config.get("ref_audio_path") or "")
+    if not ref_audio:
+        _raise_tts_http_error(400, "GPTSOVITS_REFERENCE_ERROR", "请选择或填写 GPT-SoVITS 服务端可读取的参考音频路径")
+    params["ref_audio_path"] = ref_audio
     
     # 可选参数：参考文本
     prompt_text = config.get("prompt_text", "")
@@ -2282,49 +3040,17 @@ async def tts_gptsovits(text: str, config: dict):
     params["super_sampling"] = config.get("super_sampling", False)
     
     try:
-        # 流式模式：直接返回流式响应，不预先请求
-        if streaming_mode:
-            async def stream_audio():
-                try:
-                    # 使用较小的 chunk_size 确保数据能尽快返回前端
-                    # GPT-SoVITS 返回的是 PCM 数据，4KB 约 0.0625 秒音频 (32kHz, 16bit, mono)
-                    chunk_size = 8192  # 8KB per chunk
-                    if method == "GET":
-                        async with HTTP_CLIENT.stream("GET", f"{api_url}/tts", params=params) as r:
-                            r.raise_for_status()
-                            async for chunk in r.aiter_bytes(chunk_size=chunk_size):
-                                yield chunk
-                    else:
-                        async with HTTP_CLIENT.stream("POST", f"{api_url}/tts", json=params) as r:
-                            r.raise_for_status()
-                            async for chunk in r.aiter_bytes(chunk_size=chunk_size):
-                                yield chunk
-                except httpx.HTTPStatusError as e:
-                    # 流式请求中的错误无法正常返回，记录日志
-                    print(f"GPT-SoVITS 流式请求错误: {e}")
-                    raise
-        
-            # 流式模式使用 raw 格式，前端会转换为 WAV
-            return StreamingResponse(stream_audio(), media_type="audio/raw")
-        
-        # 非流式模式：等待完整响应
-        if method == "GET":
-            response = await HTTP_CLIENT.get(f"{api_url}/tts", params=params)
-        else:
-            # 官方 api_v2.py POST 期望 JSON，且会校验 body 模型
-            response = await HTTP_CLIENT.post(f"{api_url}/tts", json=params)
-        
-        response.raise_for_status()
-        content_type = response.headers.get("content-type", "audio/wav")
-        return Response(content=response.content, media_type=content_type)
+        return await _gpt_audio_request(f"{api_url}/tts", method, params)
+    except HTTPException:
+        raise
+    except (httpx.InvalidURL, httpx.UnsupportedProtocol):
+        _raise_tts_http_error(400, "GPTSOVITS_CONFIG_ERROR", "GPT-SoVITS 服务地址无效")
     except httpx.TimeoutException:
         _raise_tts_http_error(504, "GPTSOVITS_TIMEOUT", "GPT-SoVITS 请求超时，请尝试缩短文本长度")
-    except httpx.HTTPStatusError as e:
-        error_detail = e.response.text if e.response else str(e)
-        print(f"GPT-SoVITS 请求失败: {error_detail}")
-        _raise_tts_http_error(500, "GPTSOVITS_HTTP_ERROR", f"GPT-SoVITS 请求失败: {error_detail}")
     except httpx.ConnectError:
         _raise_tts_http_error(503, "GPTSOVITS_CONNECT_ERROR", "无法连接到 GPT-SoVITS 服务，请确认服务已启动")
+    except httpx.RequestError as e:
+        _raise_tts_http_error(502, "GPTSOVITS_HTTP_ERROR", f"GPT-SoVITS 响应中断: {e}")
     except Exception as e:
         _raise_tts_http_error(500, "GPTSOVITS_UNKNOWN_ERROR", f"GPT-SoVITS 请求失败: {e}")
 
@@ -2426,7 +3152,8 @@ async def tts_indextts(text: str, config: dict):
     except httpx.HTTPStatusError as e:
         error_detail = e.response.text if e.response else str(e)
         print(f"IndexTTS2 请求失败: {error_detail}")
-        _raise_tts_http_error(500, "INDEXTTS_HTTP_ERROR", f"IndexTTS2 请求失败: {error_detail}")
+        status = e.response.status_code if e.response.is_client_error else 502
+        _raise_tts_http_error(status, "INDEXTTS_HTTP_ERROR", f"IndexTTS2 请求失败: {error_detail}")
     except Exception as e:
         _raise_tts_http_error(500, "INDEXTTS_UNKNOWN_ERROR", f"IndexTTS2 请求失败: {e}")
 

@@ -2,15 +2,77 @@
  * WAV 音频处理工具函数（供 tts_fetch.worker.js 和 tts_preload.worker.js 共享）
  */
 
-function hasWavHeader(arrayBuffer) {
-  if (arrayBuffer.byteLength < 12) return false;
-  const view = new DataView(arrayBuffer);
-  return view.getUint32(0, false) === 0x52494646 && view.getUint32(8, false) === 0x57415645;
+async function audioResponseKind(resp) {
+  const type = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (!resp.ok || type === 'application/json') throw new Error(await parseTTSError(resp));
+  if (/^audio\/(x-)?wav(e)?$/.test(type)) {
+    return resp.headers.get('x-tts-streaming') === '1' ? 'stream-wav' : 'wav';
+  }
+  if (/^audio\/(x-)?(raw|pcm)$/.test(type) || type === 'application/octet-stream') return 'raw';
+  if (!type.startsWith('audio/')) throw new Error('语音服务返回了非音频数据');
+  return 'encoded';
 }
 
-function getSampleRateFromWav(arrayBuffer) {
-  if (arrayBuffer.byteLength < 28) return 32000;
-  return new DataView(arrayBuffer).getUint32(24, true);
+// 分块读取时，只有读到 data 块才能确定采样位置。fmt 可变长，其他块按偶数字节对齐。
+function audioLayout(bytes, kind, done) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  if (bytes.length < 12 && !done) return null;
+  if (bytes.length < 12 || view.getUint32(0) !== 0x52494646 || view.getUint32(8) !== 0x57415645) {
+    if (kind !== 'raw') throw new Error('WAV 音频头无效');
+    return { offset: 0, sampleRate: 32000, blockAlign: 2, size: Infinity };
+  }
+  let sampleRate, blockAlign;
+  for (let pos = 12; pos + 8 <= bytes.length;) {
+    const tag = view.getUint32(pos);
+    const length = view.getUint32(pos + 4, true);
+    const offset = pos + 8;
+    if (tag === 0x64617461) { // data
+      if (!sampleRate || !blockAlign) throw new Error('WAV 音频格式无效');
+      // GPT-SoVITS 在开始推理时给出的 WAVE 头尚无最终长度。
+      const unknown = kind !== 'wav' && (length === 0 || length === 0xffffffff);
+      return { offset, sampleRate, blockAlign, size: unknown ? Infinity : length };
+    }
+    if (tag === 0x666d7420) { // fmt
+      if (length < 16) throw new Error('WAV 音频格式无效');
+      if (offset + 16 > bytes.length) break;
+      const format = view.getUint16(offset, true);
+      const channels = view.getUint16(offset + 2, true);
+      sampleRate = view.getUint32(offset + 4, true);
+      blockAlign = view.getUint16(offset + 12, true);
+      const bits = view.getUint16(offset + 14, true);
+      if (kind !== 'wav' && (format !== 1 || channels !== 1 || bits !== 16 || blockAlign !== 2)) {
+        throw new Error('流式播放需要单声道 16 位 PCM 音频');
+      }
+    }
+    pos = offset + length + (length % 2);
+  }
+  if (done) throw new Error('WAV 音频头不完整');
+  return null;
+}
+
+function buildWavBlob(buffer, kind) {
+  const { offset, blockAlign, size } = audioLayout(new Uint8Array(buffer), kind, true);
+  const available = buffer.byteLength - offset;
+  const dataLength = size === Infinity ? available : size;
+  if (!dataLength || dataLength > available || dataLength % blockAlign) {
+    throw new Error('音频采样数据不完整');
+  }
+  if (!offset) return pcmToWav(buffer, 32000, 1, 16);
+  const view = new DataView(buffer);
+  const declared = view.getUint32(4, true);
+  if (declared !== 0xffffffff && declared + 8 > buffer.byteLength) throw new Error('WAV 音频被截断');
+  if (kind !== 'wav') {
+    view.setUint32(4, buffer.byteLength - 8, true);
+    view.setUint32(offset - 4, dataLength, true);
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+async function bufferedAudioBlob(resp, kind) {
+  if (kind !== 'encoded') return buildWavBlob(await resp.arrayBuffer(), kind);
+  const blob = await resp.blob();
+  if (!blob.size) throw new Error('语音服务返回了空音频');
+  return blob;
 }
 
 function writeString(view, offset, string) {
@@ -57,12 +119,12 @@ function pcmToWav(pcmArrayBuffer, sampleRate, numChannels, bitsPerSample) {
 async function parseTTSError(resp) {
   let errText = 'HTTP ' + resp.status;
   try {
-    const ct = resp.headers.get('content-type') || '';
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
     if (ct.includes('application/json')) {
       const data = await resp.json();
       const detail = (data && (data.detail || data)) || {};
       const code = detail.error_code || detail.code || null;
-      const msg = detail.message || detail.detail || '';
+      const msg = typeof detail === 'string' ? detail : detail.message || detail.detail || '';
       if (code || msg) {
         errText = (code ? code + ':' : '') + (typeof msg === 'string' ? msg : JSON.stringify(msg));
       }

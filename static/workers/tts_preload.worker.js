@@ -14,36 +14,7 @@ function abortAll() {
 
 async function fetchBlobForText(text, ttsParams, controller) {
   const resp = await fetch('/api/tts/speak?text=' + encodeURIComponent(text) + '&' + ttsParams, { signal: controller.signal });
-  if (!resp.ok) {
-    throw new Error(await parseTTSError(resp));
-  }
-  const ct = resp.headers.get('content-type') || '';
-  const isRaw = ct.includes('raw') || ct.includes('pcm') || ct.includes('octet-stream');
-  if (!isRaw) return await resp.blob();
-  const reader = resp.body.getReader();
-  let isFirst = true;
-  let sampleRate = 32000;
-  const chunks = [];
-  let total = 0;
-  let hasHeader = false;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.length;
-    if (isFirst) {
-      const buf = value.buffer.slice(value.byteOffset || 0, (value.byteOffset || 0) + (value.byteLength || value.length));
-      if (hasWavHeader(buf)) {
-        hasHeader = true;
-        sampleRate = getSampleRateFromWav(buf);
-      }
-      isFirst = false;
-    }
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) { merged.set(c, offset); offset += c.length; }
-  return hasHeader ? new Blob([merged], { type: 'audio/wav' }) : pcmToWav(merged.buffer, sampleRate, 1, 16);
+  return bufferedAudioBlob(resp, await audioResponseKind(resp));
 }
 
 self.onmessage = async (e) => {
@@ -74,7 +45,6 @@ self.onmessage = async (e) => {
   } catch {}
 
   const MAX_CONCURRENCY = concurrency;
-  let activeCount = 0;
   const queue = [...tasks];
 
   const processNext = async () => {
@@ -89,23 +59,27 @@ self.onmessage = async (e) => {
     }
 
     if (myRun !== runId) return;
-    activeCount++;
     const ctl = new AbortController();
     controllers.set(id, ctl);
 
     try {
       const blob = await fetchBlobForText(text, ttsParams, ctl);
       if (myRun === runId) {
-        self.postMessage({ type: 'preload_blob', id, blob });
+        self.postMessage({ type: 'preload_blob', id, text, ttsParams, blob });
       }
     } catch (err) {
       const aborted = err && (err.name === 'AbortError');
       if (!aborted && myRun === runId) {
-        self.postMessage({ type: 'error', id, error: err?.message || 'ERROR' });
+        const error = err?.message || 'ERROR';
+        self.postMessage({ type: 'error', id, error });
+        if (/^(GPTSOVITS_((REFERENCE|CONFIG|MODEL|CONNECT)_ERROR|BAD_AUDIO)|INDEXTTS_CONNECT_ERROR|EDGE_NOT_INSTALLED):/.test(error)) {
+          // 此队列的每个段落都使用同一套配置。
+          runId++;
+          abortAll();
+        }
       }
     } finally {
-      controllers.delete(id);
-      activeCount--;
+      if (controllers.get(id) === ctl) controllers.delete(id);
       if (myRun === runId) await processNext();
     }
   };

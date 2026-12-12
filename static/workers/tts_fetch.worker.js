@@ -19,94 +19,79 @@ self.onmessage = async (e) => {
   if (type !== 'fetch') return;
 
   const { index, text, ttsParams, preload } = data;
+  let streamed = false;
+  const controller = new AbortController();
 
   try {
-    const controller = new AbortController();
     controllers.set(index, controller);
     const resp = await fetch('/api/tts/speak?text=' + encodeURIComponent(text) + '&' + ttsParams, {
       signal: controller.signal
     });
 
-    if (!resp.ok) {
-      throw new Error(await parseTTSError(resp));
-    }
-
-    const contentType = resp.headers.get('content-type') || '';
-    const isRaw = contentType.includes('raw') || contentType.includes('pcm') || contentType.includes('octet-stream');
-
-    if (isRaw && resp.body) {
+    const kind = await audioResponseKind(resp);
+    if (!preload && (kind === 'raw' || kind === 'stream-wav') && resp.body) {
       const reader = resp.body.getReader();
-      let isFirst = true;
-      let sampleRate = 32000;
-      let chunks = [];
-      let total = 0;
-      let hasHeader = false;
+      const chunks = [];
+      let pending = new Uint8Array();
+      let layout;
+      let remaining;
 
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        total += value.length;
-
-        let byteOffset = value.byteOffset || 0;
-        let byteLength = value.byteLength || value.length || 0;
-
-        if (isFirst) {
-          const tempBuffer = value.buffer.slice(byteOffset, byteOffset + byteLength);
-          if (hasWavHeader(tempBuffer)) {
-            hasHeader = true;
-            sampleRate = getSampleRateFromWav(tempBuffer);
-            if (byteLength > 44) {
-              byteOffset += 44;
-              byteLength -= 44;
-            } else {
-              byteLength = 0;
-            }
-          }
-          isFirst = false;
+        if (value) chunks.push(value);
+        let bytes = value || new Uint8Array();
+        if (pending.length) {
+          const joined = new Uint8Array(pending.length + bytes.length);
+          joined.set(pending);
+          joined.set(bytes, pending.length);
+          bytes = joined;
         }
 
-        if (byteLength > 0) {
-          const int16 = new Int16Array(value.buffer, byteOffset, byteLength / 2);
-          const float32 = new Float32Array(int16.length);
-          for (let i = 0; i < int16.length; i++) {
-            float32[i] = int16[i] / 32768.0;
+        // 网络分块可能切开 WAV 头或一个 16 位采样。
+        if (!layout) {
+          layout = audioLayout(bytes, kind, done);
+          if (!layout) {
+            pending = bytes;
+            continue;
+          }
+          bytes = bytes.subarray(layout.offset);
+          remaining = layout.size;
+        }
+
+        // 已知 data 长度时，不能把随后的元数据当作音频。
+        if (bytes.length > remaining) bytes = bytes.subarray(0, remaining);
+        const count = Math.floor(bytes.length / 2);
+        pending = bytes.subarray(count * 2);
+        remaining -= count * 2;
+        if (count) {
+          const view = new DataView(bytes.buffer, bytes.byteOffset, count * 2);
+          const samples = new Float32Array(count);
+          for (let i = 0; i < count; i++) {
+            samples[i] = view.getInt16(i * 2, true) / 32768;
           }
           self.postMessage({
-            type: 'f32Chunk',
-            index,
-            sampleRate,
-            buffer: float32.buffer,
-            preload: !!preload
-          }, [float32.buffer]);
+            type: 'f32Chunk', index, sampleRate: layout.sampleRate, buffer: samples.buffer, preload: false
+          }, [samples.buffer]);
+          streamed = true;
         }
+        if (done) break;
       }
 
-      const merged = new Uint8Array(total);
-      let offset = 0;
-      for (const c of chunks) {
-        merged.set(c, offset);
-        offset += c.length;
-      }
-
-      let blob;
-      if (hasHeader) {
-        blob = new Blob([merged], { type: 'audio/wav' });
-      } else {
-        blob = pcmToWav(merged.buffer, sampleRate, 1, 16);
-      }
-
-      self.postMessage({ type: 'blob', index, blob, streamed: true, preload: !!preload });
+      const blob = buildWavBlob(await new Blob(chunks).arrayBuffer(), kind);
+      self.postMessage({ type: 'blob', index, blob, streamed, preload: !!preload });
       return;
     }
 
-    const blob = await resp.blob();
+    const blob = await bufferedAudioBlob(resp, kind);
     self.postMessage({ type: 'blob', index, blob, streamed: false, preload: !!preload });
 
   } catch (err) {
-    const aborted = err && (err.name === 'AbortError');
-    self.postMessage({ type: 'error', index, error: aborted ? 'ABORTED' : (err?.message || 'ERROR') });
+    const aborted = err?.name === 'AbortError';
+    controller.abort();
+    // 片段已经入队时重试会导致重复朗读。
+    const message = (streamed ? 'TTS_STREAM_INTERRUPTED:' : '') + (err?.message || 'ERROR');
+    self.postMessage({ type: 'error', index, error: aborted ? 'ABORTED' : message });
   } finally {
-    controllers.delete(index);
+    if (controllers.get(index) === controller) controllers.delete(index);
   }
 };

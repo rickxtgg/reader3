@@ -1,334 +1,193 @@
 (() => {
-  function onEngineChange() {
-    const engine = document.getElementById('tts-engine').value;
-    localStorage.setItem(TTS_ENGINE_KEY, engine);
-    updateVisibility();
-    save();
-  }
+  // 每行按本地设置名、控件 ID 后缀、接口字段名排列。仅用于页面的字段不参与合成请求。
+  const fields = {
+    edge: [
+      ['voice', 'voice', 'voice'],
+      ['rate', 'rate', 'rate'],
+      ['volume', 'volume', 'volume'],
+      ['pitch', 'pitch', 'pitch'],
+    ],
+    gptsovits: [
+      ['version', 'version'],
+      ['method', 'method', 'method'],
+      ['streaming', 'streaming', 'streaming_mode'],
+      ['url', 'url', 'api_url'],
+      ['ref', 'ref', 'ref_audio_path'],
+      ['prompt', 'prompt', 'prompt_text'],
+      ['textLang', 'text-lang', 'text_lang'],
+      ['promptLang', 'prompt-lang', 'prompt_lang'],
+      ['topK', 'top-k', 'top_k'],
+      ['topP', 'top-p', 'top_p'],
+      ['temperature', 'temperature', 'temperature'],
+      ['textSplit', 'text-split', 'text_split_method'],
+      ['speed', 'speed', 'speed_factor'],
+      ['repetition', 'repetition', 'repetition_penalty'],
+      ['seed', 'seed', 'seed'],
+      ['parallel', 'parallel', 'parallel_infer'],
+      ['splitBucket', 'split-bucket', 'split_bucket'],
+      ['batchSize', 'batch-size', 'batch_size'],
+      ['sampleSteps', 'sample-steps', 'sample_steps'],
+      ['gptPath', 'gpt-path'],
+      ['sovitsPath', 'sovits-path'],
+      ['modelDir', 'model-dir'],
+    ],
+    indextts: [
+      ['url', 'url', 'api_url'],
+      ['spk', 'spk', 'spk_audio_prompt'],
+      ['emo', 'emo', 'emo_audio_prompt'],
+      ['emoAlpha', 'emo-alpha', 'emo_alpha'],
+      ['useEmoText', 'use-emo-text', 'use_emo_text'],
+      ['emoText', 'emo-text', 'emo_text'],
+      ['outputFormat', 'output-format', 'output_format'],
+      ['audioBitdepth', 'audio-bitdepth', 'audio_bitdepth'],
+      ['maxTextTokens', 'max-text-tokens', 'max_text_tokens_per_segment'],
+      ['intervalSilenceMs', 'interval-silence', 'interval_silence_ms'],
+      ['doSample', 'do-sample', 'do_sample'],
+      ['useRandom', 'use-random', 'use_random'],
+      ['resumeProject', 'resume-project', 'resume_project'],
+      ['splitBucket', 'split-bucket', 'split_bucket'],
+      ['bucketThreshold', 'bucket-threshold', 'bucket_threshold'],
+      ['topP', 'top-p', 'top_p'],
+      ['topK', 'top-k', 'top_k'],
+      ['temperature', 'temperature', 'temperature'],
+      ['lengthPenalty', 'length-penalty', 'length_penalty'],
+      ['numBeams', 'num-beams', 'num_beams'],
+      ['repetitionPenalty', 'repetition-penalty', 'repetition_penalty'],
+      ['maxMelTokens', 'max-mel-tokens', 'max_mel_tokens'],
+      ['concurrency', 'concurrency', 'concurrency'],
+    ],
+  };
+
+  const control = id => document.getElementById(id);
+  const engines = Object.keys(fields);
+  const read = el => el.type === 'checkbox' ? el.checked : el.value;
 
   function updateVisibility() {
-    const engine = document.getElementById('tts-engine').value;
-    document.getElementById('edge-settings').style.display = engine === 'edge' ? 'block' : 'none';
-    document.getElementById('gptsovits-settings').style.display = engine === 'gptsovits' ? 'block' : 'none';
-    document.getElementById('indextts-settings').style.display = engine === 'indextts' ? 'block' : 'none';
+    const selected = control('tts-engine').value;
+    for (const engine of engines) {
+      control(engine + '-settings').style.display = selected === engine ? 'block' : 'none';
+    }
+  }
+
+  function edgeValue(name) {
+    const value = Number(control('edge-' + name).value);
+    return (value >= 0 ? '+' : '') + value + (name === 'pitch' ? 'Hz' : '%');
+  }
+
+  function syncControls() {
+    ttsAutoAdvance = control('tts-auto-advance').checked;
+    ttsSkipToc = control('tts-skip-toc').checked;
+    ttsSkipCopyright = control('tts-skip-copyright').checked;
+    for (const name of ['rate', 'volume', 'pitch']) {
+      control('edge-' + name + '-value').textContent = edgeValue(name);
+    }
+    control('gptsovits-speed-value').textContent = control('gptsovits-speed').value + 'x';
+    control('indextts-emo-alpha-value').textContent = control('indextts-emo-alpha').value;
+    updateVisibility();
   }
 
   function save() {
-    const autoAdvance = document.getElementById('tts-auto-advance').checked;
-    ttsAutoAdvance = autoAdvance;
-    ttsSkipToc = document.getElementById('tts-skip-toc').checked;
-    ttsSkipCopyright = document.getElementById('tts-skip-copyright').checked;
-
+    syncControls();
     const settings = {
-      autoAdvance: autoAdvance,
+      autoAdvance: ttsAutoAdvance,
       skipToc: ttsSkipToc,
       skipCopyright: ttsSkipCopyright,
-      preload: parseInt(document.getElementById('tts-preload-count').value || '-1', 10),
-      engine: document.getElementById('tts-engine').value,
-      uploadToServer: !!document.getElementById('tts-upload-to-server')?.checked,
-      edge: {
-        voice: document.getElementById('edge-voice').value,
-        rate: document.getElementById('edge-rate').value,
-        volume: document.getElementById('edge-volume').value,
-        pitch: document.getElementById('edge-pitch').value
-      },
-      gptsovits: {
-        url: document.getElementById('gptsovits-url').value,
-        version: document.getElementById('gptsovits-version').value,
-        method: document.getElementById('gptsovits-method').value,
-        streaming: document.getElementById('gptsovits-streaming').checked,
-        ref: document.getElementById('gptsovits-ref').value,
-        prompt: document.getElementById('gptsovits-prompt').value,
-        textLang: document.getElementById('gptsovits-text-lang').value,
-        promptLang: document.getElementById('gptsovits-prompt-lang').value,
-        topK: document.getElementById('gptsovits-top-k').value,
-        topP: document.getElementById('gptsovits-top-p').value,
-        temperature: document.getElementById('gptsovits-temperature').value,
-        textSplit: document.getElementById('gptsovits-text-split').value,
-        speed: document.getElementById('gptsovits-speed').value,
-        repetition: document.getElementById('gptsovits-repetition').value,
-        seed: document.getElementById('gptsovits-seed').value,
-        parallel: document.getElementById('gptsovits-parallel').checked,
-        splitBucket: document.getElementById('gptsovits-split-bucket').checked,
-        batchSize: document.getElementById('gptsovits-batch-size').value,
-        sampleSteps: document.getElementById('gptsovits-sample-steps').value,
-        gptPath: document.getElementById('gptsovits-gpt-path').value,
-        sovitsPath: document.getElementById('gptsovits-sovits-path').value,
-        modelDir: document.getElementById('gptsovits-model-dir').value,
-        refList: Array.from(document.getElementById('gptsovits-ref-list').options).map(o => ({ value: o.value, text: o.text }))
-      },
-      indextts: {
-        url: document.getElementById('indextts-url').value,
-        spk: document.getElementById('indextts-spk').value,
-        emo: document.getElementById('indextts-emo').value,
-        emoAlpha: document.getElementById('indextts-emo-alpha').value,
-        useEmoText: document.getElementById('indextts-use-emo-text').checked,
-        emoText: document.getElementById('indextts-emo-text').value,
-        outputFormat: document.getElementById('indextts-output-format').value,
-        audioBitdepth: document.getElementById('indextts-audio-bitdepth').value,
-        maxTextTokens: document.getElementById('indextts-max-text-tokens').value,
-        intervalSilenceMs: document.getElementById('indextts-interval-silence').value,
-        doSample: document.getElementById('indextts-do-sample').checked,
-        useRandom: document.getElementById('indextts-use-random').checked,
-        resumeProject: document.getElementById('indextts-resume-project').checked,
-        splitBucket: document.getElementById('indextts-split-bucket').checked,
-        bucketThreshold: document.getElementById('indextts-bucket-threshold').value,
-        topP: document.getElementById('indextts-top-p').value,
-        topK: document.getElementById('indextts-top-k').value,
-        temperature: document.getElementById('indextts-temperature').value,
-        lengthPenalty: document.getElementById('indextts-length-penalty').value,
-        numBeams: document.getElementById('indextts-num-beams').value,
-        repetitionPenalty: document.getElementById('indextts-repetition-penalty').value,
-        maxMelTokens: document.getElementById('indextts-max-mel-tokens').value,
-        concurrency: document.getElementById('indextts-concurrency').value
-      }
+      preload: TTS_PRELOAD_COUNT,
+      engine: control('tts-engine').value,
+      uploadToServer: control('tts-upload-to-server').checked,
     };
+    for (const engine of engines) {
+      settings[engine] = {};
+      for (const [key, suffix] of fields[engine]) {
+        settings[engine][key] = read(control(engine + '-' + suffix));
+      }
+    }
     localStorage.setItem(TTS_SETTINGS_KEY, JSON.stringify(settings));
     localStorage.setItem(TTS_ENGINE_KEY, settings.engine);
-    TTS_PRELOAD_COUNT = settings.preload;
-    persistPreloadCount(TTS_PRELOAD_COUNT);
-
-    document.getElementById('edge-rate-value').textContent = (settings.edge.rate >= 0 ? '+' : '') + settings.edge.rate + '%';
-    document.getElementById('edge-volume-value').textContent = (settings.edge.volume >= 0 ? '+' : '') + settings.edge.volume + '%';
-    document.getElementById('edge-pitch-value').textContent = (settings.edge.pitch >= 0 ? '+' : '') + settings.edge.pitch + 'Hz';
-    document.getElementById('gptsovits-speed-value').textContent = settings.gptsovits.speed + 'x';
-
-    updateVisibility();
   }
 
   function load() {
+    let settings = {}, legacyEngine;
     try {
-      const saved = localStorage.getItem(TTS_SETTINGS_KEY);
-      if (saved) {
-        const settings = JSON.parse(saved);
-        const autoAdvance = settings.autoAdvance !== false;
-        document.getElementById('tts-auto-advance').checked = autoAdvance;
-        ttsAutoAdvance = autoAdvance;
+      legacyEngine = localStorage.getItem(TTS_ENGINE_KEY);
+      settings = JSON.parse(localStorage.getItem(TTS_SETTINGS_KEY)) || {};
+    } catch {
+      showMessage('warn', '无法读取本地朗读设置，已使用服务端默认值');
+    }
+    control('tts-auto-advance').checked = settings.autoAdvance !== false;
+    control('tts-skip-toc').checked = settings.skipToc !== false;
+    control('tts-skip-copyright').checked = settings.skipCopyright !== false;
+    control('tts-upload-to-server').checked = !!settings.uploadToServer;
+    TTS_PRELOAD_COUNT = [settings.preload, SERVER_PRELOAD_DEFAULT, -1]
+      .find(value => Number.isSafeInteger(value) && value >= -1);
+    control('tts-preload-count').value = TTS_PRELOAD_COUNT;
+    control('tts-engine').value = [settings.engine, legacyEngine, SERVER_TTS_CONFIG.default_engine, 'edge']
+      .find(engine => engines.includes(engine));
 
-        const skipToc = settings.skipToc !== false;
-        const skipCopyright = settings.skipCopyright !== false;
-        document.getElementById('tts-skip-toc').checked = skipToc;
-        document.getElementById('tts-skip-copyright').checked = skipCopyright;
-        ttsSkipToc = skipToc;
-        ttsSkipCopyright = skipCopyright;
-
-        const preload = Number.isFinite(settings.preload) ? settings.preload : SERVER_PRELOAD_DEFAULT;
-        document.getElementById('tts-preload-count').value = preload ?? -1;
-        TTS_PRELOAD_COUNT = preload ?? -1;
-
-        document.getElementById('tts-engine').value = settings.engine || 'edge';
-
-        if (settings.edge) {
-          document.getElementById('edge-voice').value = settings.edge.voice || 'zh-CN-XiaoxiaoNeural';
-          document.getElementById('edge-rate').value = settings.edge.rate || 0;
-          document.getElementById('edge-volume').value = settings.edge.volume || 0;
-          document.getElementById('edge-pitch').value = settings.edge.pitch || 0;
-        }
-
-        if (settings.gptsovits) {
-          const g = settings.gptsovits;
-          document.getElementById('gptsovits-url').value = g.url || 'http://127.0.0.1:9880';
-          document.getElementById('gptsovits-version').value = g.version || 'v2';
-          document.getElementById('gptsovits-method').value = g.method || 'POST';
-          document.getElementById('gptsovits-streaming').checked = g.streaming !== false;
-          document.getElementById('gptsovits-ref').value = g.ref || '';
-          document.getElementById('gptsovits-prompt').value = g.prompt || '';
-          if (typeof updateGPTSoVITSLangOptions === 'function') updateGPTSoVITSLangOptions();
-          document.getElementById('gptsovits-text-lang').value = g.textLang || 'all_zh';
-          document.getElementById('gptsovits-prompt-lang').value = g.promptLang || 'all_zh';
-          document.getElementById('gptsovits-top-k').value = g.topK || 5;
-          document.getElementById('gptsovits-top-p').value = g.topP || 1;
-          document.getElementById('gptsovits-temperature').value = g.temperature || 1;
-          document.getElementById('gptsovits-text-split').value = g.textSplit || 'cut5';
-          document.getElementById('gptsovits-speed').value = g.speed || 1;
-          document.getElementById('gptsovits-speed-value').textContent = (g.speed || 1) + 'x';
-          document.getElementById('gptsovits-repetition').value = g.repetition || 1.35;
-          document.getElementById('gptsovits-seed').value = g.seed || -1;
-          document.getElementById('gptsovits-parallel').checked = g.parallel !== false;
-          document.getElementById('gptsovits-split-bucket').checked = g.splitBucket !== false;
-          document.getElementById('gptsovits-batch-size').value = g.batchSize || 1;
-          document.getElementById('gptsovits-sample-steps').value = g.sampleSteps || 32;
-          document.getElementById('gptsovits-gpt-path').value = g.gptPath || '';
-          document.getElementById('gptsovits-sovits-path').value = g.sovitsPath || '';
-          document.getElementById('gptsovits-model-dir').value = g.modelDir || '.';
-          if (g.refList && g.refList.length > 1) {
-            const select = document.getElementById('gptsovits-ref-list');
-            select.innerHTML = '';
-            g.refList.forEach(item => {
-              const opt = document.createElement('option');
-              opt.value = item.value;
-              opt.textContent = item.text;
-              select.appendChild(opt);
-            });
-            select.style.display = 'block';
+    for (const engine of engines) {
+      for (const [key, suffix, param] of fields[engine]) {
+        const el = control(engine + '-' + suffix);
+        const value = settings[engine]?.[key] ?? (param ? SERVER_TTS_CONFIG[engine]?.[param] : undefined);
+        if (value != null) {
+          if (el.type === 'checkbox') {
+            el.checked = value === true;
+          } else if (el.type === 'range' || el.type === 'number') {
+            // Edge 的配置文件使用带符号和单位的值，控件只接受数字。
+            const number = engine === 'edge' ? parseFloat(value) : Number(value);
+            if (value !== '' && Number.isFinite(number)) el.value = String(number);
+          } else if (el.options && !Array.from(el.options).some(o => o.value === value)) {
+            // 配置文件中的 Edge 语音可能不在内置的精简列表内。
+            if (engine === 'edge' && key === 'voice' && value) {
+              el.add(new Option(value, value));
+              el.value = value;
+            }
+          } else {
+            el.value = value;
           }
-        } else {
-          if (typeof updateGPTSoVITSLangOptions === 'function') updateGPTSoVITSLangOptions();
         }
-
-        if (settings.indextts) {
-          const i = settings.indextts;
-          document.getElementById('indextts-url').value = i.url || 'http://127.0.0.1:9881';
-          document.getElementById('indextts-spk').value = i.spk || '';
-          document.getElementById('indextts-emo').value = i.emo || '';
-          document.getElementById('indextts-emo-alpha').value = i.emoAlpha || 1;
-          document.getElementById('indextts-emo-alpha-value').textContent = i.emoAlpha || 1;
-          document.getElementById('indextts-use-emo-text').checked = !!i.useEmoText;
-          document.getElementById('indextts-emo-text').value = i.emoText || '';
-          document.getElementById('indextts-output-format').value = i.outputFormat || 'wav';
-          document.getElementById('indextts-audio-bitdepth').value = i.audioBitdepth || 'int16';
-          document.getElementById('indextts-max-text-tokens').value = i.maxTextTokens || 120;
-          document.getElementById('indextts-interval-silence').value = i.intervalSilenceMs || 200;
-          document.getElementById('indextts-do-sample').checked = i.doSample !== false;
-          document.getElementById('indextts-use-random').checked = i.useRandom !== false;
-          document.getElementById('indextts-resume-project').checked = i.resumeProject !== false;
-          document.getElementById('indextts-split-bucket').checked = i.splitBucket !== false;
-          document.getElementById('indextts-bucket-threshold').value = i.bucketThreshold || 0.75;
-          document.getElementById('indextts-top-p').value = i.topP || 0.8;
-          document.getElementById('indextts-top-k').value = i.topK || 30;
-          document.getElementById('indextts-temperature').value = i.temperature || 0.8;
-          document.getElementById('indextts-length-penalty').value = (i.lengthPenalty ?? 0.0);
-          document.getElementById('indextts-num-beams').value = i.numBeams || 3;
-          document.getElementById('indextts-repetition-penalty').value = i.repetitionPenalty || 10.0;
-          document.getElementById('indextts-max-mel-tokens').value = i.maxMelTokens || 1500;
-          document.getElementById('indextts-concurrency').value = i.concurrency || 1;
-        }
-
-        if (Object.prototype.hasOwnProperty.call(settings, 'uploadToServer')) {
-          const el = document.getElementById('tts-upload-to-server');
-          if (el) el.checked = !!settings.uploadToServer;
-        }
-
-        document.getElementById('edge-rate-value').textContent = (settings.edge?.rate >= 0 ? '+' : '') + (settings.edge?.rate || 0) + '%';
-        document.getElementById('edge-volume-value').textContent = (settings.edge?.volume >= 0 ? '+' : '') + (settings.edge?.volume || 0) + '%';
-        document.getElementById('edge-pitch-value').textContent = (settings.edge?.pitch >= 0 ? '+' : '') + (settings.edge?.pitch || 0) + 'Hz';
+        if (engine === 'gptsovits' && key === 'version') updateGPTSoVITSLangOptions();
       }
-    } catch (e) {}
-
-    if (!document.getElementById('gptsovits-text-lang').options.length) {
-      if (typeof updateGPTSoVITSLangOptions === 'function') updateGPTSoVITSLangOptions();
     }
-    if (TTS_PRELOAD_COUNT === -1 && SERVER_PRELOAD_DEFAULT !== undefined) {
-      document.getElementById('tts-preload-count').value = SERVER_PRELOAD_DEFAULT ?? -1;
-      TTS_PRELOAD_COUNT = SERVER_PRELOAD_DEFAULT ?? -1;
-    }
+    syncControls();
+  }
 
-    updateVisibility();
+  // 远端模型是有状态的，同一个 URL 切换权重后，旧音频不能再用于新请求。
+  const unsavedVersions = new Map();
+  const modelKey = url => 'reader3_gpt_model:' + url.trim().replace(/\/+$/, '');
+  function markGPTModelChanged(url) {
+    const key = modelKey(url);
+    const version = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+    try {
+      localStorage.setItem(key, version);
+      unsavedVersions.delete(key);
+    } catch {
+      unsavedVersions.set(key, version);
+      showMessage('warn', '模型已切换，但缓存标记只能在本页生效');
+    }
   }
 
   function getParams() {
-    const engine = document.getElementById('tts-engine').value;
-    let params = 'engine=' + engine;
-    if (engine === 'edge') {
-      const rate = document.getElementById('edge-rate').value;
-      const volume = document.getElementById('edge-volume').value;
-      const pitch = document.getElementById('edge-pitch').value;
-      const voice = document.getElementById('edge-voice').value;
-      params += '&voice=' + encodeURIComponent(voice);
-      params += '&rate=' + encodeURIComponent((rate >= 0 ? '+' : '') + rate + '%');
-      params += '&volume=' + encodeURIComponent((volume >= 0 ? '+' : '') + volume + '%');
-      params += '&pitch=' + encodeURIComponent((pitch >= 0 ? '+' : '') + pitch + 'Hz');
-    } else if (engine === 'gptsovits') {
-      let refPath = document.getElementById('gptsovits-ref').value.trim();
-      refPath = refPath.replace(/^["']|["']$/g, '');
-      const g = {
-        url: document.getElementById('gptsovits-url').value,
-        method: document.getElementById('gptsovits-method').value,
-        streaming: document.getElementById('gptsovits-streaming').checked,
-        ref: refPath,
-        prompt: document.getElementById('gptsovits-prompt').value,
-        textLang: document.getElementById('gptsovits-text-lang').value,
-        promptLang: document.getElementById('gptsovits-prompt-lang').value,
-        topK: document.getElementById('gptsovits-top-k').value,
-        topP: document.getElementById('gptsovits-top-p').value,
-        temperature: document.getElementById('gptsovits-temperature').value,
-        textSplit: document.getElementById('gptsovits-text-split').value,
-        speed: document.getElementById('gptsovits-speed').value,
-        repetition: document.getElementById('gptsovits-repetition').value,
-        seed: document.getElementById('gptsovits-seed').value,
-        parallel: document.getElementById('gptsovits-parallel').checked,
-        splitBucket: document.getElementById('gptsovits-split-bucket').checked,
-        batchSize: document.getElementById('gptsovits-batch-size').value,
-        sampleSteps: document.getElementById('gptsovits-sample-steps').value
-      };
-      params += '&method=' + g.method;
-      params += '&streaming_mode=' + g.streaming;
-      if (g.url) params += '&api_url=' + encodeURIComponent(g.url);
-      if (g.ref) params += '&ref_audio_path=' + encodeURIComponent(g.ref);
-      if (g.prompt) params += '&prompt_text=' + encodeURIComponent(g.prompt);
-      params += '&text_lang=' + g.textLang;
-      params += '&prompt_lang=' + g.promptLang;
-      params += '&top_k=' + g.topK;
-      params += '&top_p=' + g.topP;
-      params += '&temperature=' + g.temperature;
-      params += '&text_split_method=' + g.textSplit;
-      params += '&speed_factor=' + g.speed;
-      params += '&repetition_penalty=' + g.repetition;
-      params += '&seed=' + g.seed;
-      params += '&parallel_infer=' + g.parallel;
-      params += '&split_bucket=' + g.splitBucket;
-      params += '&batch_size=' + g.batchSize;
-      params += '&sample_steps=' + g.sampleSteps;
-    } else if (engine === 'indextts') {
-      const url = document.getElementById('indextts-url').value;
-      let spk = document.getElementById('indextts-spk').value.trim();
-      let emo = document.getElementById('indextts-emo').value.trim();
-      spk = spk.replace(/^["']|["']$/g, '');
-      emo = emo.replace(/^["']|["']$/g, '');
-      const emoAlpha = document.getElementById('indextts-emo-alpha').value;
-      const useEmoText = document.getElementById('indextts-use-emo-text').checked;
-      const emoText = document.getElementById('indextts-emo-text').value;
-      const outputFormat = document.getElementById('indextts-output-format').value;
-      const audioBitdepth = document.getElementById('indextts-audio-bitdepth').value;
-      const maxTextTokens = document.getElementById('indextts-max-text-tokens').value;
-      const intervalSilenceMs = document.getElementById('indextts-interval-silence').value;
-      const doSample = document.getElementById('indextts-do-sample').checked;
-      const useRandom = document.getElementById('indextts-use-random').checked;
-      const resumeProject = document.getElementById('indextts-resume-project').checked;
-      const splitBucket = document.getElementById('indextts-split-bucket').checked;
-      const bucketThreshold = document.getElementById('indextts-bucket-threshold').value;
-      const topP = document.getElementById('indextts-top-p').value;
-      const topK = document.getElementById('indextts-top-k').value;
-      const temperature = document.getElementById('indextts-temperature').value;
-      const lengthPenalty = document.getElementById('indextts-length-penalty').value;
-      const numBeams = document.getElementById('indextts-num-beams').value;
-      const repetitionPenalty = document.getElementById('indextts-repetition-penalty').value;
-      const maxMelTokens = document.getElementById('indextts-max-mel-tokens').value;
-      if (url) params += '&api_url=' + encodeURIComponent(url);
-      if (spk) params += '&spk_audio_prompt=' + encodeURIComponent(spk);
-      if (emo) params += '&emo_audio_prompt=' + encodeURIComponent(emo);
-      if (emoAlpha) params += '&emo_alpha=' + encodeURIComponent(emoAlpha);
-      params += '&use_emo_text=' + useEmoText;
-      if (emoText) params += '&emo_text=' + encodeURIComponent(emoText);
-      if (outputFormat) params += '&output_format=' + encodeURIComponent(outputFormat);
-      if (audioBitdepth) params += '&audio_bitdepth=' + encodeURIComponent(audioBitdepth);
-      if (maxTextTokens) params += '&max_text_tokens_per_segment=' + encodeURIComponent(maxTextTokens);
-      if (intervalSilenceMs) params += '&interval_silence_ms=' + encodeURIComponent(intervalSilenceMs);
-      params += '&do_sample=' + doSample;
-      params += '&use_random=' + useRandom;
-      params += '&resume_project=' + resumeProject;
-      params += '&split_bucket=' + splitBucket;
-      if (bucketThreshold) params += '&bucket_threshold=' + encodeURIComponent(bucketThreshold);
-      if (topP) params += '&top_p=' + encodeURIComponent(topP);
-      if (topK) params += '&top_k=' + encodeURIComponent(topK);
-      if (temperature) params += '&temperature=' + encodeURIComponent(temperature);
-      if (lengthPenalty) params += '&length_penalty=' + encodeURIComponent(lengthPenalty);
-      if (numBeams) params += '&num_beams=' + encodeURIComponent(numBeams);
-      if (repetitionPenalty) params += '&repetition_penalty=' + encodeURIComponent(repetitionPenalty);
-      if (maxMelTokens) params += '&max_mel_tokens=' + encodeURIComponent(maxMelTokens);
-      
-      // 获取并发数
-      const concurrency = document.getElementById('indextts-concurrency')?.value || 1;
-      params += '&concurrency=' + encodeURIComponent(concurrency);
+    const engine = control('tts-engine').value;
+    const params = ['engine=' + engine];
+    for (const [key, suffix, param] of fields[engine]) {
+      if (!param) continue;
+      const el = control(engine + '-' + suffix);
+      let value = read(el);
+      if (engine === 'edge' && key !== 'voice') value = edgeValue(key);
+      if (['ref', 'spk', 'emo'].includes(key)) value = value.trim().replace(/^["']|["']$/g, '');
+      // 用户清空参考路径或提示词后必须发送空串，否则服务端会再次套用默认值。
+      if (value === '' && !['ref', 'spk', 'emo', 'prompt', 'emoText'].includes(key)) continue;
+      params.push(param + '=' + encodeURIComponent(value));
     }
-    return params;
+    if (engine === 'gptsovits') {
+      if (control('gptsovits-streaming').checked) params.push('media_type=wav');
+      const key = modelKey(control('gptsovits-url').value);
+      let version = unsavedVersions.get(key);
+      try { version ||= localStorage.getItem(key); } catch {}
+      if (version) params.push('model_revision=' + encodeURIComponent(version));
+    }
+    return params.join('&');
   }
 
-  window.Settings = {
-    onEngineChange,
-    updateVisibility,
-    save,
-    load,
-    getParams,
-  };
+  window.Settings = { onEngineChange: save, updateVisibility, save, load, getParams, markGPTModelChanged };
 })();
