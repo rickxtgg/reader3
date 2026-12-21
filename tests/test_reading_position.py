@@ -56,6 +56,52 @@ class ReadingPositionTests(unittest.TestCase):
             **self.query, "directory": str(directory or self.first),
         }).json()
 
+    def test_shelf_displays_listening_position_and_opens_the_right_copy(self):
+        self.book_id = "听 & # 100%_data"
+        for shelf in (self.first, self.other):
+            self.publish(shelf, ["one.xhtml"])
+        self.server.set_reading_progress(self.book_id, 0, 0, str(self.first), "one.xhtml")
+        page = BeautifulSoup(self.client.get("/").text, "html.parser")
+        self.assertEqual(len(page.select(".listen-link")), 1)
+        listen = page.select_one(".book-data .listen-link")
+        card = listen.find_parent("article")
+        self.assertEqual(card.select_one(".audio-meta").get_text(strip=True), "听至第 1 节 · 第 1 段")
+        self.assertIn("听至第 1 节 · 第 1 段", card.select_one(".book-data").text)
+        self.assertNotIn("100%", card.text)
+        self.assertNotIn("字数", card.text)
+        self.assertEqual(listen.get_text(strip=True), "继续听")
+        self.assertNotIn("listen=", card.select_one(".resume-link")["href"])
+        self.assertNotIn("listen=", card.select_one(".btn")["href"])
+        reader = self.client.get(listen["href"])
+        self.assertEqual(reader.status_code, 200)
+        self.assertEqual(dict(reader.url.params), {
+            "dir": str(self.first), "resume": "1", "para": "0", "listen": "1",
+        })
+        main = BeautifulSoup(reader.text, "html.parser").select_one("#main")
+        self.assertEqual(main["data-book-id"], self.book_id)
+        self.assertEqual(main["data-book-dir"], str(self.first))
+
+    def test_paired_listening_link_keeps_public_directory_and_zero_based_indices(self):
+        import lan
+        self.server.set_reading_progress(self.book_id, 1, 5, str(self.first), "b.xhtml")
+        app = lan.create_app(lan.private_interface("192.168.1.3/24"))
+        desktop = TestClient(app, base_url="http://127.0.0.1:8124", client=("127.0.0.1", 50000))
+        self.addCleanup(desktop.close)
+        phone = TestClient(app, base_url="http://192.168.1.3:8124", client=("192.168.1.5", 50000))
+        self.addCleanup(phone.close)
+        pin = BeautifulSoup(desktop.get("/").text, "html.parser").select_one(".pin").text
+        page = phone.post("/pair", data={"code": pin}, headers={"origin": "http://192.168.1.3:8124"})
+        shelf = BeautifulSoup(page.text, "html.parser")
+        self.assertEqual(shelf.select_one(".audio-meta").get_text(strip=True), "听至第 2 节 · 第 6 段")
+        reader = phone.get(shelf.select_one(".listen-link")["href"])
+        self.assertEqual(reader.status_code, 200)
+        self.assertEqual(reader.url.path, "/read/book_data/1")
+        key = shelf.select_one(".resume-link")["data-progress-key"]
+        self.assertNotEqual(key, str(self.first))
+        self.assertEqual(dict(reader.url.params), {
+            "dir": key, "resume": "1", "para": "5", "listen": "1",
+        })
+
     def test_reordered_chapter_resumes_by_file_and_removed_chapter_is_hidden(self):
         save = {**self.query, "chapter_index": 1, "paragraph_index": 3}
         self.assertEqual(self.client.post("/api/progress", json=save).status_code, 200)
@@ -64,11 +110,14 @@ class ReadingPositionTests(unittest.TestCase):
         info, = self.server.scan_all_books()
         self.assertEqual(info["progress_detail"]["chapter_title"], "b.xhtml")
         self.assertEqual(info["progress_percent"], 50)
+        card = BeautifulSoup(self.client.get("/").text, "html.parser")
+        self.assertEqual(urlsplit(card.select_one(".listen-link")["href"]).path, "/read/book_data/0")
 
         self.publish(self.first, ["a.xhtml"])
         self.assertEqual(self.progress(), {})
         info, = self.server.scan_all_books()
         self.assertIsNone(info["progress_percent"])
+        self.assertIsNone(BeautifulSoup(self.client.get("/").text, "html.parser").select_one(".listen-link"))
         self.assertEqual(self.client.post("/api/progress", json=save).status_code, 400)
         stale = {**save, "chapter_index": 0, "chapter_href": "b.xhtml"}
         self.assertEqual(self.client.post("/api/progress", json=stale).status_code, 409)

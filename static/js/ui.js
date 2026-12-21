@@ -61,6 +61,7 @@
       const para = list[idx];
       if (!para) return;
       para.node.classList.add('tts-highlight');
+      window.ReadingPosition?.ignoreScroll?.();
       para.node.scrollIntoView({ behavior: behavior === 'auto' ? 'auto' : 'smooth', block: 'center' });
     } catch {}
   }

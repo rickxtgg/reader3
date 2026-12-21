@@ -12,6 +12,9 @@
     {% macro icon(name) -%}
         <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#icon-{{ name }}"/></svg>
     {%- endmacro %}
+    {% macro listening_position(progress) -%}
+        听至第 {{ progress.chapter_index + 1 }} 节 · 第 {{ progress.paragraph_index + 1 }} 段
+    {%- endmacro %}
     <svg width="0" height="0" aria-hidden="true" style="position:absolute">
         <defs>
             <path id="icon-book" d="M12 6Q7 2 2 5v15q5-3 10 0 5-3 10 0V5q-5-3-10 1v14"/>
@@ -108,8 +111,8 @@
                         <h2 class="book-title" title="{{ book.title }}">{{ book.title }}</h2>
                         <p class="author" title="{{ book.author }}">{{ book.author or '佚名' }}</p>
                         <div class="book-meta">{{ book.chapters }} 节
-                            {% if book.progress_percent is not none %}
-                            <span class="audio-meta">{{ icon('audio') }}朗读 {{ book.progress_percent }}%</span>
+                            {% if book.progress %}
+                            <span class="audio-meta">{{ icon('audio') }}<span>{{ listening_position(book.progress) }}</span></span>
                             {% endif %}
                         </div>
                         <div class="book-actions">
@@ -126,13 +129,16 @@
                         {% if not lan and book.location and book.location != '.' %}
                         <p class="location">{{ icon('folder') }}{{ book.location }}</p>
                         {% endif %}
-                        {% if book.progress_percent is not none %}
-                        <h3>上次朗读</h3>
-                        <div class="progress-track"><div class="progress-fill" data-progress="{{ book.progress_percent }}"></div></div>
-                        <p>第 {{ (book.progress.chapter_index or 0) + 1 }} / {{ book.chapters }} 节（{{ book.progress_percent }}%）</p>
-                        {% if book.progress_detail %}
-                        <p>章节 {{ book.progress_detail.chapter_title }}<br>字数 {{ book.progress_detail.read_words }} / {{ book.progress_detail.total_words }}</p>
-                        {% endif %}
+                        {% if book.progress %}
+                        <div class="listening">
+                            <div>
+                                <h3>{{ listening_position(book.progress) }}</h3>
+                                {% if book.progress_detail and book.progress_detail.chapter_title %}
+                                <p>{{ book.progress_detail.chapter_title }}</p>
+                                {% endif %}
+                            </div>
+                            <a class="listen-link outline" href="/read/{{ book.id|urlencode }}/{{ book.progress.chapter_index }}?dir={{ book.location|urlencode }}&amp;resume=1&amp;para={{ book.progress.paragraph_index }}&amp;listen=1">{{ icon('audio') }}继续听</a>
+                        </div>
                         {% endif %}
                     </div>
                 </article>
@@ -518,7 +524,6 @@
             cards.replaceWith(next);
             const directories = page.getElementById('dir-list');
             if (directories) document.getElementById('dir-list').replaceWith(directories);
-            updateProgressBars();
             window.ReadingPosition?.refreshShelf();
             window.Shelf?.refresh();
         }
@@ -725,18 +730,6 @@
             return updateTrash('trash/clear', {}, () => showMessage('success', '备份区已清空'), snapshot);
         }
 
-        function updateProgressBars() {
-            const fills = document.querySelectorAll('.progress-fill[data-progress]');
-            fills.forEach(el => {
-                const v = parseFloat(el.getAttribute('data-progress') || '0');
-                if (!isNaN(v)) {
-                    el.style.width = v + '%';
-                }
-            });
-        }
-        updateProgressBars();
-
-        // 已移除文本路径添加目录入口，改为资源管理器选择
     </script>
 </body>
 </html>

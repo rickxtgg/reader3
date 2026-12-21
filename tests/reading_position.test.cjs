@@ -5,10 +5,12 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const source = readFileSync(path.join(__dirname, '../static/js/reading-position.js'), 'utf8');
+const ui = readFileSync(path.join(__dirname, '../static/js/ui.js'), 'utf8');
 const reader = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
 
-function page(storage, shelf, chapter = 1, restore = true) {
+function page(storage, shelf, chapter = 1, restore = true, navigation = {}) {
   const events = {};
+  const { tab = new Map(), url = '/read/one/' + chapter, type = 'navigate' } = navigation;
   const main = {
     dataset: { progressKey: shelf + '|one', currentHref: 'chapter#2.xhtml', chapterIndex: String(chapter) },
     scrollHeight: 600, clientHeight: 200, scrollTop: 0,
@@ -16,8 +18,18 @@ function page(storage, shelf, chapter = 1, restore = true) {
   };
   const links = [];
   const context = {
-    URL, location: { hash: '' },
-    document: { querySelectorAll: () => links },
+    URL, location: new URL(url, 'http://localhost'),
+    performance: { getEntriesByType: () => [{ type }] },
+    document: {
+      getElementById: id => id === 'main' ? main : null,
+      querySelectorAll: () => links,
+      addEventListener(type, fn) { events[type] = fn; },
+    },
+    sessionStorage: {
+      getItem: key => tab.get(key) ?? null,
+      setItem: (key, value) => tab.set(key, value),
+      removeItem: key => tab.delete(key),
+    },
     localStorage: {
       getItem: key => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, value),
@@ -38,6 +50,147 @@ function link(shelf) {
     href: 'http://localhost/read/one?dir=' + encodeURIComponent(shelf),
   };
 }
+
+function click(view, href, toc, modifiers = {}) {
+  const anchor = {
+    href: new URL(href, view.context.location).href,
+    hash: new URL(href, view.context.location).hash,
+    matches: () => toc, getAttribute: () => href,
+  };
+  view.events.click({ target: { closest: () => anchor }, button: 0, ...modifiers });
+}
+
+test('a manual chapter turn records the destination once it appears, even with no scroll range', () => {
+  const storage = new Map(), tab = new Map();
+  const first = page(storage, 'shelf', 0, true, { tab });
+  first.main.scrollTop = 160;
+  first.events.scroll();
+  first.context.ReadingPosition.prepareNavigation('/read/one/1');
+  first.main.scrollTop = 280;
+  first.events.scroll();
+  first.events.pagehide();
+  const saved = () => JSON.parse(storage.get(first.key));
+  const next = page(storage, 'shelf', 1, true, { tab });
+  next.main.scrollHeight = next.main.clientHeight;
+  next.events.load?.();
+  assert.equal(saved().chapter, 0);
+  assert.equal(saved().scroll, 0.4);
+  next.events.pageshow({ persisted: false });
+  assert.equal(saved().chapter, 1);
+  assert.equal(saved().href, next.main.dataset.currentHref);
+  assert.equal(saved().scroll, 0);
+  assert.equal(tab.size, 0);
+  next.context.ReadingPosition.prepareNavigation('/read/one/0');
+  page(storage, 'shelf', 0, true, { tab }).events.pageshow({ persisted: false });
+  assert.equal(saved().chapter, 0);
+});
+
+test('previews, autoplay, another copy and history never confirm a pending chapter turn', () => {
+  for (const [shelf, url, type] of [
+    ['shelf', '/read/one/2'], ['shelf', '/read/one/1?autoplay=1'],
+    ['other', '/read/one/1'], ['shelf', '/read/one/1', 'back_forward'],
+  ]) {
+    const storage = new Map(), tab = new Map();
+    page(storage, 'shelf', 0, true, { tab }).context.ReadingPosition.prepareNavigation('/read/one/1');
+    const target = page(storage, shelf, 1, true, { tab, url, type });
+    target.events.pageshow({ persisted: false });
+    if (type === 'back_forward') {
+      target.main.scrollTop = 100;
+      target.events.scroll();
+    }
+    target.events.pagehide();
+    assert.equal(storage.size, 0);
+  }
+  const storage = new Map();
+  const cached = page(storage, 'shelf');
+  cached.events.pageshow({ persisted: true });
+  cached.main.scrollTop = 100;
+  cached.events.scroll();
+  cached.events.pagehide();
+  assert.equal(storage.size, 0);
+});
+
+test('a delayed chapter turn cannot replace newer progress from another tab', () => {
+  const storage = new Map(), tab = new Map();
+  const old = page(storage, 'shelf', 0, true, { tab });
+  old.context.Date = { now: () => Date.now() - 5000 };
+  old.context.ReadingPosition.prepareNavigation('/read/one/1');
+  const target = page(storage, 'shelf', 1, true, { tab });
+  const other = page(storage, 'shelf', 2);
+  other.main.scrollTop = 160;
+  other.events.scroll();
+  other.events.pagehide();
+  target.events.pageshow({ persisted: false });
+  assert.equal(JSON.parse(storage.get(target.key)).chapter, 2);
+  assert.equal(JSON.parse(storage.get(target.key)).scroll, 0.4);
+});
+
+test('disabled session storage and abandoned turns leave ordinary scrolling usable', () => {
+  for (const tab of [null, new Map()]) {
+    const storage = new Map();
+    const old = page(storage, 'shelf', 0, true, { tab });
+    old.context.Date = { now: () => Date.now() - 120000 };
+    old.context.ReadingPosition.prepareNavigation('/read/one/1');
+    const target = page(storage, 'shelf', 1, true, { tab });
+    target.events.pageshow({ persisted: false });
+    assert.equal(storage.size, 0);
+    target.main.scrollTop = 100;
+    target.events.scroll();
+    target.events.pagehide();
+    assert.equal(JSON.parse(storage.get(target.key)).scroll, 0.25);
+  }
+});
+
+test('only explicit TOC destinations record same-page and cross-chapter anchors', () => {
+  const storage = new Map(), tab = new Map();
+  const p = page(storage, 'shelf', 0, true, { tab });
+  const saved = () => JSON.parse(storage.get(p.key));
+  click(p, '#section', true);
+  p.context.location.hash = '#section';
+  p.main.scrollTop = 180;
+  p.events.scroll();
+  p.events.timer();
+  assert.equal(saved().scroll, 0.45);
+  click(p, '#footnote', false);
+  p.context.location.hash = '#footnote';
+  p.main.scrollTop = 320;
+  p.events.scroll();
+  p.events.timer();
+  p.events.pagehide();
+  assert.equal(saved().scroll, 0.45);
+  const url = '/read/one/1#section';
+  click(p, url, false);
+  click(p, url, true, { ctrlKey: true });
+  assert.equal(tab.size, 0);
+  click(p, url, true);
+  const next = page(storage, 'shelf', 1, false, { tab, url });
+  next.events.pageshow({ persisted: false });
+  next.main.scrollTop = 80;
+  next.events.timer();
+  assert.equal(saved().chapter, 1);
+  assert.equal(saved().scroll, 0.2);
+});
+
+test('narration scrolling preserves a pending manual position until the user takes over', () => {
+  for (const action of ['wheel', 'touchmove', 'pointerdown', 'keydown']) {
+    const storage = new Map();
+    const p = page(storage, 'shelf');
+    vm.runInNewContext(ui, p.context);
+    const scroll = top => { p.main.scrollTop = top; p.events.scroll(); };
+    scroll(120);
+    p.context.ttsParagraphs = [{ node: {
+      classList: { add() {} }, scrollIntoView() { scroll(200); },
+    } }];
+    p.context.UI.highlight(0);
+    scroll(320);
+    p.events.timer();
+    assert.equal(JSON.parse(storage.get(p.key)).scroll, 0.3);
+    p.events[action]({ key: 'PageDown', target: p.main });
+    scroll(360);
+    p.events.pagehide();
+    assert.equal(JSON.parse(storage.get(p.key)).scroll, 0.9);
+  }
+});
 
 test('resume links are ready before cover images load and refreshed on browser back', () => {
   const library = readFileSync(path.join(__dirname, '../templates/library.html'), 'utf8');

@@ -2,7 +2,7 @@
 window.Dialogs = (() => {
   let active = false;
 
-  async function open({ title, message, action = '确定', danger = false, label, value = '', choices }) {
+  async function open({ title, message, action = '确定', danger = false, label, value = '', choices, digits }) {
     if (active) return null;
     const dialog = document.createElement('dialog');
     dialog.className = 'reader-dialog';
@@ -34,7 +34,12 @@ window.Dialogs = (() => {
       if (choices) {
         for (const item of choices) field.add(new Option(item, item));
       } else {
-        field.autocomplete = 'off';
+        field.autocomplete = digits ? 'one-time-code' : 'off';
+        if (digits) {
+          field.inputMode = 'numeric';
+          field.pattern = '[0-9]{' + digits + '}';
+          field.maxLength = digits;
+        }
         field.spellcheck = false;
       }
       field.value = value;

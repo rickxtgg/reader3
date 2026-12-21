@@ -14,11 +14,18 @@ function section(start, end) {
 
 function reader() {
   const timers = new Map();
+  const elements = new Map();
   let timerId = 0;
   const page = {
     console: { log() {}, error() {} },
     document: {
-      getElementById: () => ({ style: {}, value: 'edge' }),
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, {
+          style: {}, value: 'edge', setAttribute() {},
+          classList: { add() {}, contains() { return true; } },
+        });
+        return elements.get(id);
+      },
       querySelectorAll: () => [],
     },
     location: { search: '' },
@@ -40,12 +47,13 @@ function reader() {
   vm.createContext(page);
   vm.runInContext([
     section('let ttsParagraphs = [];', 'window.ttsPlay ='),
-    section('function canResume(', '// === TTS 设置管理 ==='),
+    section('let progressSaveErrorShown =', '// === TTS 设置管理 ==='),
     section('const TTS_MAX_RETRY =', 'async function persistPreloadCount'),
     section('let globalAudioContext = null;', '// 流式接收并实时播放'),
     section('const knownMissingKeys =', '// Blob 转 Base64'),
     section('let playbackController =', '// 检测当前章节是否需要跳过'),
     section('// === 主控制函数 ===', '// 为了向后兼容'),
+    section('async function checkAutoPlay()', "document.addEventListener('DOMContentLoaded'"),
     'window.ttsParagraphs = ttsParagraphs = [{text: "one"}, {text: "two"}, {text: "three"}];',
   ].join('\n'), page);
   vm.runInContext(readFileSync(path.join(__dirname, '../static/js/ui.js'), 'utf8'), page);
@@ -91,6 +99,251 @@ test('a disconnected speech service gets a bounded retry on one paragraph and ca
   assert.deepEqual(errors, [0]);
   assert.equal(page.evaluate('ttsIsPlaying'), false);
   assert.equal(page.location.href, undefined);
+});
+
+async function advance(page, turns = 16) {
+  for (let n = 0; n < turns; n++) {
+    await new Promise(resolve => setImmediate(resolve));
+    page.runTimers();
+  }
+  await new Promise(resolve => setImmediate(resolve));
+}
+
+test('persistent network failures cannot silently finish a chapter, and retry targets the failed paragraph', async () => {
+  const page = reader();
+  const calls = [], failed = [];
+  page.fetchAudioForIndex = async index => {
+    calls.push(index);
+    throw new TypeError('Failed to fetch');
+  };
+  page.handleTTSError = (_, index) => failed.push(index);
+  await page.ttsPlay(true, 1);
+  await advance(page);
+  assert.deepEqual(calls, [1, 1, 1, 1]);
+  assert.deepEqual(failed, [1]);
+  assert.equal(page.location.href, undefined);
+  assert.equal(page.evaluate('ttsIsPlaying'), false);
+  page.startFetchWorker = page.startPlaybackWorker = () => null;
+  await page.retrySpeech();
+  assert.deepEqual([...page.evaluate('ttsFetchQueue')], [1, 2]);
+  assert.equal(page.document.getElementById('tts-recovery').hidden, true);
+  await page.ttsStop();
+});
+
+test('a pairing error makes one request and offers inline pairing without losing the paragraph', async () => {
+  const page = reader();
+  page.Reader = { serverTtsConfig: { lan: true } };
+  page.AudioContext = class { state = 'running'; async close() {} };
+  const calls = [];
+  page.fetchAudioForIndex = async index => {
+    calls.push(index);
+    throw new Error('LAN_PAIRING_EXPIRED:配对已过期');
+  };
+  page.handleTTSError = () => {};
+  await page.ttsPlay(true, 1);
+  await advance(page);
+  assert.deepEqual(calls, [1]);
+  assert.equal(page.location.href, undefined);
+  assert.equal(page.document.getElementById('tts-skip').hidden, true);
+  const requests = [];
+  page.Dialogs = { prompt: async () => '001234' };
+  page.fetch = async (url, opts) => {
+    requests.push([url, opts.method, opts.body.get('code')]);
+    return { ok: true, redirected: requests.length === 2 };
+  };
+  page.showMessage = () => {};
+  await page.retrySpeech();
+  assert.equal(page.evaluate('playbackFailure.expired'), true);
+  await page.retrySpeech();
+  assert.deepEqual(requests, [['/pair', 'POST', '001234'], ['/pair', 'POST', '001234']]);
+  assert.equal(page.evaluate('playbackFailure.expired'), false);
+  page.startFetchWorker = page.startPlaybackWorker = () => null;
+  await page.ttsPlay();
+  assert.equal(page.evaluate('ttsCurrentIndex'), 1);
+  await page.ttsStop();
+});
+
+test('a failed lookahead cannot interrupt the paragraph already playing', async () => {
+  const page = reader();
+  const failed = [];
+  page.handleTTSError = (_, idx) => failed.push(idx);
+  page.evaluate(`
+    ttsIsPlaying = true;
+    globalAudioContext = { state: 'running', currentTime: 0, close() {} };
+    globalNextPlayTime = 4;
+    ttsNextPlayIndex = 1;
+    ttsReadyQueue[1] = {failure:new Error('Failed to fetch')};
+  `);
+  const playing = page.startPlaybackWorker();
+  await advance(page, 2);
+  assert.equal(page.evaluate('ttsIsPlaying'), true);
+  assert.deepEqual(failed, []);
+  page.evaluate('globalAudioContext.currentTime = 4');
+  await advance(page, 2);
+  await playing;
+  assert.deepEqual(failed, [1]);
+  assert.equal(page.location.href, undefined);
+});
+
+test('pairing that expires before progress lookup retries the lookup instead of playing paragraph zero', async () => {
+  const page = reader();
+  page.Reader = { serverTtsConfig: { lan: true } };
+  page.AudioContext = class { state = 'running'; async close() {} };
+  page.startFetchWorker = page.startPlaybackWorker = () => null;
+  page.Dialogs = { prompt: async () => '001234' };
+  page.handleTTSError = () => {};
+  const urls = [];
+  page.fetch = async url => {
+    urls.push(url);
+    if (urls.length === 1) return { status: 401, ok: false };
+    if (url === '/pair') return { ok: true, redirected: true };
+    return { ok: true, json: async () => ({ chapter_index: 0, paragraph_index: 2 }) };
+  };
+  await page.ttsPlay();
+  await advance(page, 2);
+  assert.equal(page.evaluate('playbackFailure.index'), null);
+  await page.retrySpeech();
+  await page.retrySpeech();
+  assert.equal(page.evaluate('ttsCurrentIndex'), 2);
+  assert.deepEqual(urls, ['/api/progress?book_id=book', '/pair', '/api/progress?book_id=book']);
+  await page.ttsStop();
+});
+
+test('a tap after blocked automatic playback keeps the new chapter start and ignores old progress', async () => {
+  const page = reader();
+  const urls = [];
+  let resumes = 0;
+  page.AudioContext = class {
+    state = 'suspended';
+    async resume() {
+      if (!resumes++) throw new Error('tap required');
+      this.state = 'running';
+    }
+    async close() {}
+  };
+  page.fetch = async url => {
+    urls.push(url);
+    return { ok: true, json: async () => ({ chapter_index: 0, paragraph_index: 2 }) };
+  };
+  page.startFetchWorker = page.startPlaybackWorker = () => null;
+  await page.ttsPlay(false, null, true);
+  assert.equal(page.evaluate('ttsIsPlaying'), false);
+  await page.ttsPlay();
+  assert.equal(page.evaluate('ttsCurrentIndex'), 0);
+  assert.deepEqual(urls, []);
+  assert.equal(resumes, 2);
+  await page.ttsStop();
+});
+
+test('an expired progress save stops cached speech, but stale responses cannot stop a new session', async () => {
+  const page = reader();
+  Object.assign(page, {
+    Reader: { serverTtsConfig: { lan: true } }, BOOK_ID: 'one', BOOK_DIR: 'alias',
+    mainEl: { dataset: {progressKey: 'alias'} }, spineHrefs: ['one.xhtml'],
+    handleTTSError() {},
+  });
+  let complete;
+  page.fetch = () => new Promise(resolve => { complete = resolve; });
+  page.evaluate('ttsIsPlaying = true; globalCurrentPlayingIndex = 1');
+  const old = page.saveProgressToServer(0, 1);
+  page.evaluate('playbackRevision++');
+  complete({ status: 401 });
+  assert.equal(await old, false);
+  assert.equal(page.evaluate('ttsIsPlaying'), true);
+  const current = page.saveProgressToServer(0, 1);
+  complete({ status: 401 });
+  assert.equal(await current, false);
+  await advance(page, 2);
+  assert.equal(page.evaluate('ttsIsPlaying'), false);
+  assert.equal(page.evaluate('playbackFailure.expired'), true);
+  assert.equal(page.evaluate('playbackFailure.index'), 1);
+});
+
+test('a failed position lookup never silently starts over at the beginning', async () => {
+  const page = reader();
+  page.fetch = async () => { throw new TypeError('Failed to fetch'); };
+  page.handleTTSError = () => {};
+  await page.ttsPlay();
+  await advance(page, 2);
+  assert.equal(page.evaluate('ttsIsPlaying'), false);
+  assert.equal(page.evaluate('playbackFailure.index'), null);
+  assert.equal(page.document.getElementById('tts-skip').hidden, true);
+});
+
+test('decoding failure stops instead of reaching the chapter end, and stop cancels recovery', async () => {
+  const page = reader();
+  const failures = [];
+  page.fetchAudioForIndex = async () => new Blob(['invalid']);
+  page.playAudioBlob = async () => { throw new Error('decode failed'); };
+  page.handleTTSError = (e, idx) => failures.push([e.message, idx]);
+  page.preloadNextChapter = () => {};
+  await page.ttsPlay(true, 0);
+  await advance(page);
+  assert.equal(failures.length, 1);
+  assert.match(failures[0][0], /^TTS_DECODE_ERROR:/);
+  assert.equal(failures[0][1], 0);
+  assert.equal(page.location.href, undefined);
+  await page.ttsStop();
+  await page.retrySpeech();
+  await page.skipFailedParagraph();
+  assert.equal(page.evaluate('ttsIsPlaying'), false);
+});
+
+test('a bad cached blob is replaced once with the same voice and only after successful decoding', async () => {
+  const page = reader();
+  const log = [];
+  const bad = new Blob(['bad']), fresh = new Blob(['good']);
+  page.evaluate('ttsIsPlaying = true');
+  page.getTTSParams = () => 'engine=edge&voice=first';
+  page.TTS.audioCacheKey = async () => 'entry';
+  page.getCachedAudio = async () => bad;
+  page.TTS.discardPreloadByText = async (text, params) => log.push(['discard', text, params]);
+  page.TTS.fetchAudioViaWorker = async (idx, { ttsParams }) => {
+    log.push(['new', idx, ttsParams]);
+    return fresh;
+  };
+  page.playAudioBlob = async blob => {
+    log.push(['decode', await blob.text()]);
+    if (blob === bad) throw new Error('invalid');
+  };
+  page.cacheAudio = async (idx, blob, key) => log.push(['cache', idx, await blob.text(), key]);
+  const cached = await page.fetchAudioForIndex(1);
+  page.getTTSParams = () => 'engine=edge&voice=second';
+  await page.playBufferedAudio(cached, 1);
+  assert.deepEqual(log, [
+    ['decode', 'bad'], ['discard', 'two', 'engine=edge&voice=first'],
+    ['new', 1, 'engine=edge&voice=first'], ['decode', 'good'], ['cache', 1, 'good', 'entry'],
+  ]);
+});
+
+test('chapter handoff has no fixed delay and a shelf link checks the latest spoken position', async () => {
+  const page = reader();
+  const calls = [], delays = [];
+  const timer = page.setTimeout;
+  page.setTimeout = (fn, ms) => { delays.push(ms); return timer(fn); };
+  await page.ttsStop(true);
+  assert.deepEqual(delays, [0]);
+  page.runTimers();
+  assert.equal(page.location.href, '/read/book/1');
+  page.evaluate('playbackRevision = 0');
+  page.history = { replaceState() {} };
+  page.IS_AUTOPLAY_JUMP = true;
+  page.CONTINUE_LISTENING = false;
+  page.ttsPlay = (...args) => calls.push(args);
+  await page.checkAutoPlay();
+  assert.deepEqual(calls, [[false, null, true]]);
+  page.CONTINUE_LISTENING = true;
+  page.initialProgress = Promise.resolve({chapter_index: 0, paragraph_index: 2});
+  await page.checkAutoPlay();
+  assert.deepEqual(calls.at(-1), [true, 2, true]);
+  page.initialProgress = Promise.resolve({chapter_index: 0, paragraph_index: 9});
+  await page.checkAutoPlay();
+  assert.equal(calls.length, 2);
+  page.initialProgress = Promise.resolve({chapter_index: 0, paragraph_index: 0});
+  const lookup = page.checkAutoPlay();
+  await page.ttsStop();
+  await lookup;
+  assert.equal(calls.length, 2);
 });
 
 test('playback waits for weight selection and reuses complete streaming cache entries', async () => {
@@ -263,16 +516,23 @@ test('stop also cancels navigation requested by the resume button', async () => 
   assert.equal(page.location.href, undefined);
 });
 
-test('zero lookahead queues only the current paragraph and recovers from a failed paragraph', async () => {
+test('zero lookahead keeps a failed paragraph pending until the user skips it', async () => {
   const page = reader();
   page.evaluate('TTS_PRELOAD_COUNT = 0; enqueueMoreFetches()');
   assert.deepEqual([...page.evaluate('ttsFetchQueue')], [0]);
-  page.evaluate('ttsIsPlaying = true; ttsFetchQueue = []; ttsReadyQueue[0] = "ERROR"');
-  const playing = page.startPlaybackWorker();
+  page.evaluate('ttsIsPlaying = true; ttsFetchQueue = []; ttsReadyQueue[0] = {failure: new Error("offline")}');
+  const failed = [];
+  page.handleTTSError = (_, index) => failed.push(index);
+  await page.startPlaybackWorker();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(failed, [0]);
+  assert.equal(page.evaluate('ttsIsPlaying'), false);
+  assert.equal(page.location.href, undefined);
+  page.startFetchWorker = page.startPlaybackWorker = () => null;
+  await page.skipFailedParagraph();
   assert.deepEqual([...page.evaluate('ttsFetchQueue')], [1]);
-  page.evaluate('ttsIsPlaying = false');
-  page.runTimers();
-  await playing;
+  assert.equal(page.evaluate('playbackFailure'), null);
+  await page.ttsStop();
 });
 
 test('resume from the last paragraph can preload the following chapter', async () => {

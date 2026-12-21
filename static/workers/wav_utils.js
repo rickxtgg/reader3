@@ -123,15 +123,17 @@ async function parseTTSError(resp) {
     if (ct.includes('application/json')) {
       const data = await resp.json();
       const detail = (data && (data.detail || data)) || {};
-      const code = detail.error_code || detail.code || null;
+      const code = detail.error_code || detail.code || data?.error_code || data?.code;
       const msg = typeof detail === 'string' ? detail : detail.message || detail.detail || '';
-      if (code || msg) {
-        errText = (code ? code + ':' : '') + (typeof msg === 'string' ? msg : JSON.stringify(msg));
-      }
+      const message = typeof msg === 'string' ? msg : JSON.stringify(msg);
+      if (code) return code + ':' + message;
+      if (message) errText = message;
     } else {
       const textBody = await resp.text();
       if (textBody) errText = textBody;
     }
   } catch (e) {}
+  // 保留上游引擎的业务错误码，仅对未分类的 401 提示重新配对。
+  if (resp.status === 401) return 'LAN_PAIRING_EXPIRED:配对已过期，请重新配对。';
   return errText;
 }

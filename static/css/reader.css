@@ -238,6 +238,19 @@ body.has-bg-image {
 #tts-status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--muted); }
 #voice-btn { background: var(--soft); color: var(--accent); }
 #tts-resume-btn { color: var(--muted); }
+#tts-recovery:not([hidden]) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    width: min(100% - 24px, 740px);
+    margin: auto;
+    padding-top: 12px;
+    font-size: 13px;
+}
+#tts-problem { flex: 1 1 125px; }
+#tts-panel #tts-recovery button { width: auto; padding-inline: 9px; color: var(--accent); }
+#tts-retry { background: var(--soft); font-weight: 600; }
 
 /* 设置只在用户请求时展开，使用原生弹层管理焦点和 Esc。 */
 #appearance, #voice-dialog {

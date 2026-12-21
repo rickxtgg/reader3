@@ -16,13 +16,42 @@ window.ReadingPosition = (() => {
     try { localStorage.setItem(storageKey, JSON.stringify(position)); } catch {}
   }
 
-  function watchBookAnchors() {
+  // 翻章只在本标签页留下一次性目标。下一章的预取、自动连播、浏览器返回都不算主动翻章。
+  const turnKey = 'reader3_chapter_turn';
+  function prepareNavigation(url) {
+    // 离开时仍会刷写先前的手动滚动，但不要把旧页惯性滚动记成更新的进度。
+    ignoreScroll();
+    try {
+      sessionStorage.setItem(turnKey, JSON.stringify({
+        url: new URL(url, location.href).href,
+        book: document.getElementById('main').dataset.progressKey,
+        timestamp: Date.now(),
+      }));
+    } catch {}
+  }
+
+  function takeNavigation(book) {
+    try {
+      const raw = sessionStorage.getItem(turnKey);
+      sessionStorage.removeItem(turnKey);
+      const turn = JSON.parse(raw);
+      const age = Date.now() - turn?.timestamp;
+      if (turn?.book === book && turn.url === location.href &&
+          Number.isFinite(turn.timestamp) && age >= 0 && age < 60000) return turn;
+    } catch {}
+    return null;
+  }
+
+  // 平滑滚动会触发多次 scroll。等用户手动接管，比按固定时长屏蔽事件更可靠。
+  let automatic = false;
+  function ignoreScroll() { automatic = true; }
+
+  function watchBookAnchors(turn, confirm) {
     const content = document.getElementById?.('book-content');
-    if (!content) return;
     // EPUB 与页面中的控件可能重名。仅在浏览器会选中正文以外的元素时校正位置。
     function correctTarget() {
       let name = location.hash.slice(1);
-      if (!name) return;
+      if (!content || !name) return;
       try { name = decodeURIComponent(name); } catch {}
       const native = document.getElementById(name);
       if (!native || content.contains(native)) return;
@@ -31,22 +60,44 @@ window.ReadingPosition = (() => {
       target?.scrollIntoView({ block: 'start' });
     }
     window.addEventListener('pageshow', event => {
-      if (!event.persisted && location.hash) setTimeout(correctTarget, 0);
+      if (event.persisted) return ignoreScroll();
+      if (!location.hash) {
+        if (turn) confirm(turn.timestamp);
+        return;
+      }
+      setTimeout(() => {
+        correctTarget();
+        if (turn) confirm(turn.timestamp);
+      }, 0);
     });
+    window.addEventListener('popstate', ignoreScroll);
     window.addEventListener('hashchange', correctTarget);
-    // 再点同一条脚注时浏览器不触发 hashchange。
-    document.addEventListener('click', event => {
-      if (!location.hash || event.defaultPrevented || event.button !== 0 ||
+    document.addEventListener?.('click', event => {
+      if (event.defaultPrevented || event.button !== 0 ||
           event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
       const link = event.target.closest?.('#book-content a[href], #sidebar a.toc-link');
-      if (link?.hash === location.hash && link.getAttribute('href')?.startsWith('#')) {
-        setTimeout(correctTarget, 0);
+      if (!link || (link.target && link.target !== '_self')) return;
+      const toc = link.matches?.('#sidebar a.toc-link');
+      if (!link.getAttribute('href')?.startsWith('#')) {
+        if (toc) prepareNavigation(link.href);
+        return;
       }
+      ignoreScroll();
+      const timestamp = Date.now();
+      // 再点同一条脚注时浏览器不触发 hashchange。正文脚注临时跳转不覆盖阅读位置。
+      const repeated = location.hash === link.hash;
+      setTimeout(() => {
+        if (location.hash !== link.hash) return;
+        if (toc || repeated) correctTarget();
+        if (toc) confirm(timestamp);
+      }, 0);
     });
   }
 
   function watch(main, restore) {
-    watchBookAnchors();
+    const turn = takeNavigation(main.dataset.progressKey);
+    const historyVisit = window.performance?.getEntriesByType?.('navigation')[0]?.type === 'back_forward';
+    automatic = Boolean(location.hash || turn || historyVisit);
     const storageKey = key(main.dataset.progressKey);
     const chapter = Number(main.dataset.chapterIndex);
     const href = main.dataset.currentHref;
@@ -65,15 +116,32 @@ window.ReadingPosition = (() => {
       }
       pending = null;
     }
+    function position(timestamp) {
+      const range = main.scrollHeight - main.clientHeight;
+      const scroll = range > 0 ? Math.min(1, Math.max(0, main.scrollTop / range)) : 0;
+      return { chapter, href, scroll, timestamp };
+    }
+    watchBookAnchors(historyVisit ? null : turn, timestamp => {
+      if (!automatic) return;
+      pending = position(timestamp);
+      save();
+    });
+    function manual() { automatic = false; }
+    main.addEventListener('wheel', manual, { passive: true });
+    main.addEventListener('touchmove', manual, { passive: true });
+    main.addEventListener('pointerdown', manual);
+    document.addEventListener?.('keydown', event => {
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key) &&
+          !event.defaultPrevented && !event.target?.closest?.('input, textarea, select, dialog, [popover]')) manual();
+    });
     main.addEventListener('scroll', () => {
+      if (automatic) return;
       // 恢复 scrollTop 本身也会触发 scroll，不应把它当成一次新的阅读。
       const restored = main.scrollTop === restoredTop;
       restoredTop = null;
       if (restored) return;
       moved = true;
-      const range = main.scrollHeight - main.clientHeight;
-      const scroll = range > 0 ? Math.min(1, Math.max(0, main.scrollTop / range)) : 0;
-      pending = { chapter, href, scroll, timestamp: Date.now() };
+      pending = position(Date.now());
       clearTimeout(timer);
       timer = setTimeout(save, 300);
     });
@@ -81,9 +149,9 @@ window.ReadingPosition = (() => {
     document.addEventListener?.('visibilitychange', () => {
       if (document.visibilityState === 'hidden') save();
     });
-    if (restore) {
+    if (restore && !turn && !historyVisit) {
       window.addEventListener('load', () => {
-        if (moved || location.hash) return;
+        if (moved || location.hash || automatic) return;
         const saved = read(storageKey);
         if (!saved || (saved.href ? saved.href !== href : saved.chapter !== chapter)) return;
         main.scrollTop = saved.scroll * Math.max(0, main.scrollHeight - main.clientHeight);
@@ -120,5 +188,5 @@ window.ReadingPosition = (() => {
       link.href = url.href;
     }
   }
-  return { watch, refreshShelf };
+  return { watch, refreshShelf, prepareNavigation, ignoreScroll };
 })();

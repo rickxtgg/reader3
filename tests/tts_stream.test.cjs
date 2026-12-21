@@ -109,6 +109,36 @@ test('truncated responses, invalid WAV headers and empty audio cannot populate e
   }
 });
 
+test('an unclassified 401 signals pairing expiry without replacing engine-specific errors', async () => {
+  const { scope, messages } = createWorker(false);
+  const error = { error_code: 'INDEXTTS_HTTP_ERROR', message: 'service denied' };
+  for (const response of [
+    new Response(null, { status: 401 }),
+    Response.json({ detail: 'unauthorized' }, { status: 401 }),
+    Response.json({ detail: error }, { status: 401 }),
+    Response.json({ code: error.error_code, detail: error.message }, { status: 401 }),
+  ]) {
+    scope.fetch = async () => response;
+    await play(scope);
+  }
+  assert.deepEqual(messages.map(m => m.type), ['error', 'error', 'error', 'error']);
+  assert.match(messages[0].error, /^LAN_PAIRING_EXPIRED:/);
+  assert.equal(messages[1].error, messages[0].error);
+  assert.equal(messages[2].error, 'INDEXTTS_HTTP_ERROR:service denied');
+  assert.equal(messages[3].error, messages[2].error);
+});
+
+test('an expired pairing stops the preload queue after its first request', async () => {
+  const { scope, messages } = createWorker(true);
+  let calls = 0;
+  scope.fetch = async () => { calls++; return new Response(null, { status: 401 }); };
+  const tasks = Array.from({ length: 5 }, (_, id) => ({ id, text: String(id) }));
+  await scope.self.onmessage({ data: { type: 'start', tasks } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.match(messages[0].error, /^LAN_PAIRING_EXPIRED:/);
+});
+
 test('stream truncation after a live chunk is reported distinctly to prevent replay', async () => {
   const { scope, messages } = createWorker(false);
   const audio = await scope.pcmToWav(samples.buffer, 44100, 1, 16).arrayBuffer();

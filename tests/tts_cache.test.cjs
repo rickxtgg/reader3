@@ -70,6 +70,45 @@ test('memory cache stays bounded when browser storage is unavailable', async () 
   assert.equal(await tts.getPreloadBlobByText('second'), null);
 });
 
+test('discarding broken audio evicts only that preload even without IndexedDB', async () => {
+  const { page, tts, workers } = cachePage();
+  const broken = new Blob(['broken']), healthy = new Blob(['healthy']);
+  tts.startPreloadQueue(['a', 'b']);
+  for (const [id, text, blob] of [[0, 'a', broken], [1, 'b', healthy]]) {
+    await workers[0].onmessage({ data: { type: 'preload_blob', id, text, blob, ttsParams: originalVoice } });
+  }
+  page.getTTSParams = () => changedVoice;
+  await tts.setPreloadBlobByText('a', healthy);
+  assert.equal(await tts.discardPreloadByText('a', originalVoice), false);
+  assert.equal(tts.getPreloadBlob(0), null);
+  assert.equal(tts.getPreloadBlob(1), healthy);
+  assert.equal(await tts.getPreloadBlobByText('a', originalVoice), null);
+  assert.equal(await tts.getPreloadBlobByText('a'), healthy);
+  assert.equal(await tts.getPreloadBlobByText('b', originalVoice), healthy);
+});
+
+test('discarding a stored preload keeps the same audio in a different book directory', async () => {
+  const keys = new Set();
+  const indexedDB = { open() {
+    const request = { result: { transaction(name, mode) {
+      assert.equal(name, 'blobs');
+      assert.equal(mode, 'readwrite');
+      const tx = { objectStore: () => keys };
+      queueMicrotask(() => tx.oncomplete());
+      return tx;
+    } } };
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  } };
+  const { page, tts } = cachePage({ indexedDB, crypto: webcrypto });
+  const original = await tts.audioCacheKey('a');
+  keys.add(original);
+  page.BOOK_DIR = 'copy';
+  keys.add(await tts.audioCacheKey('a'));
+  assert.equal(await tts.discardPreloadByText('a'), true);
+  assert.deepEqual([...keys], [original]);
+});
+
 test('a transient IndexedDB open error does not disable caching for the whole page', async () => {
   let calls = 0;
   const { tts } = cachePage({ indexedDB: { open() { calls++; throw new Error('busy'); } } });

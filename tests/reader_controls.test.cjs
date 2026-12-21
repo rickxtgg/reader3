@@ -141,30 +141,32 @@ test('keyboard navigation never intercepts browser history, text editing, or too
   assert.deepEqual(records, ['prev']);
 });
 
-test('modified chapter clicks keep native links, repeated keys schedule one turn, leaving cancels it', () => {
-  const timers = new Map(), moves = [];
-  let id = 0;
+test('chapter changes start immediately, preserving modified clicks, reduced motion and back navigation', () => {
+  const moves = [], targets = [], effects = [];
+  let reduced = true;
   const page = {
     document: { querySelector: () => ({ dataset: { prevUrl: '/prev', nextUrl: '/next' } }) },
     location: { set href(value) { moves.push(value); } },
-    showPageTurnEffect() {},
-    setTimeout(fn) { timers.set(++id, fn); return id; },
-    clearTimeout(key) { timers.delete(key); },
+    matchMedia: () => ({ matches: reduced }),
+    ReadingPosition: { prepareNavigation(url) { targets.push(url); } },
+    showPageTurnEffect(direction) { effects.push(direction); },
     addEventListener(type, fn) { page[type] = fn; },
   };
   page.window = page;
   vm.runInNewContext(section('// 翻页导航函数', '// 从选中段落开始朗读'), page);
   page.goToNextChapter({ ctrlKey: true });
-  assert.equal(timers.size, 0);
+  assert.deepEqual(targets, []);
   page.goToPrevChapter();
   page.goToNextChapter();
-  assert.equal(timers.size, 1);
-  page.pagehide();
-  assert.equal(timers.size, 0);
-  let prevented = false;
-  page.goToPrevChapter({ button: 0, preventDefault() { prevented = true; } });
-  assert.ok(prevented);
-  for (const fn of timers.values()) fn();
   assert.deepEqual(moves, ['/prev']);
+  assert.deepEqual(effects, []);
+  page.pagehide();
+  reduced = false;
+  let prevented = false;
+  page.goToNextChapter({ button: 0, preventDefault() { prevented = true; } });
+  assert.ok(prevented);
+  assert.deepEqual(effects, ['left']);
+  assert.deepEqual(moves, ['/prev', '/next']);
+  assert.deepEqual(targets, moves);
   assert.doesNotMatch(html, /href="javascript:void\(0\)" onclick="goTo/);
 });

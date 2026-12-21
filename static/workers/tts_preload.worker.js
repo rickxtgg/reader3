@@ -72,8 +72,8 @@ self.onmessage = async (e) => {
       if (!aborted && myRun === runId) {
         const error = err?.message || 'ERROR';
         self.postMessage({ type: 'error', id, error });
-        if (/^(GPTSOVITS_((REFERENCE|CONFIG|MODEL|CONNECT)_ERROR|BAD_AUDIO)|INDEXTTS_CONNECT_ERROR|EDGE_NOT_INSTALLED):/.test(error)) {
-          // 此队列的每个段落都使用同一套配置。
+        if (/^(LAN_PAIRING_EXPIRED|GPTSOVITS_((REFERENCE|CONFIG|MODEL|CONNECT)_ERROR|BAD_AUDIO)|INDEXTTS_CONNECT_ERROR|EDGE_NOT_INSTALLED):/.test(error)) {
+          // 此队列的每个段落都使用同一套配置和配对会话。
           runId++;
           abortAll();
         }

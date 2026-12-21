@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const html = readFileSync(path.join(__dirname, '../templates/library.html'), 'utf8');
-const script = html.slice(html.indexOf('async function retryImportJob('), html.indexOf('function updateProgressBars()'));
+const script = html.slice(html.indexOf('async function retryImportJob('), html.lastIndexOf('</script>'));
 const response = (data, ok = true) => ({ ok, json: async () => data });
 
 function library() {

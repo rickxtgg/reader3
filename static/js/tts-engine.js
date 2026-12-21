@@ -105,9 +105,15 @@
   }
 
   async function deletePreloadEntry(key) {
-    const ok = await writeStore(store => store.delete(key));
-    if (ok) removeFromMemory(key);
-    return ok;
+    // 即使 IndexedDB 不可用，也不能让下一次重试再次命中已损坏的音频。
+    removeFromMemory(key);
+    return writeStore(store => store.delete(key));
+  }
+
+  async function discardPreloadByText(text, params = currentParams()) {
+    try {
+      return deletePreloadEntry(await audioCacheKey(text, params));
+    } catch { return false; }
   }
 
   async function clearIDBPreload(filter = null) {
@@ -360,6 +366,7 @@
     clearPreloadCache,
     setPreloadBlobByText,
     getPreloadBlobByText,
+    discardPreloadByText,
     setPreloadLimits,
     getPreloadLimits,
     enforceLimits,
