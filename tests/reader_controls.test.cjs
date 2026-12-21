@@ -5,11 +5,12 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const html = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
+const readerScript = readFileSync(path.join(__dirname, '../static/js/reader.js'), 'utf8');
 function section(start, end) {
-  const first = html.indexOf(start);
-  const last = html.indexOf(end, first);
+  const first = readerScript.indexOf(start);
+  const last = readerScript.indexOf(end, first);
   assert.ok(first >= 0 && last > first);
-  return html.slice(first, last);
+  return readerScript.slice(first, last);
 }
 
 function element() {

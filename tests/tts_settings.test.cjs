@@ -5,11 +5,12 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const html = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
+const readerScript = readFileSync(path.join(__dirname, '../static/js/reader.js'), 'utf8');
 const moduleSource = readFileSync(path.join(__dirname, '../static/js/settings.js'), 'utf8');
 function section(start, end) {
-  const a = html.indexOf(start), b = html.indexOf(end, a);
+  const a = readerScript.indexOf(start), b = readerScript.indexOf(end, a);
   assert.ok(a >= 0 && b > a, start);
-  return html.slice(a, b);
+  return readerScript.slice(a, b);
 }
 
 function reader(server = {}, saved = {}) {
@@ -76,8 +77,10 @@ test('first use applies server engine, voice and signed Edge settings before aut
   assert.equal(r.params().text_lang, 'ja');
   r.fields['tts-engine'].value = 'edge';
   assert.deepEqual(r.params(), { engine: 'edge', rate: '+30%', volume: '-12%', pitch: '+4Hz', voice: 'en-US-JennyNeural' });
-  assert.ok(html.indexOf('src="/static/js/settings.js') < html.indexOf('loadTTSSettings();'));
-  assert.ok(html.indexOf('loadTTSSettings();') < html.indexOf('checkAutoPlay();'));
+  const settings = html.indexOf("asset_url('js/settings.js')");
+  assert.ok(settings >= 0 && settings < html.indexOf("asset_url('js/reader.js')"));
+  const load = readerScript.indexOf('loadTTSSettings();');
+  assert.ok(load >= 0 && load < readerScript.indexOf('checkAutoPlay();'));
 });
 
 test('paired devices keep preload changes local and omit desktop speech settings', async () => {
@@ -175,7 +178,7 @@ test('unlimited local preload survives a different server default and unrelated 
   r.page.onTTSEngineChange();
   r.page.saveTTSSettings();
   assert.equal(r.requests.length, 0);
-  assert.equal((html.match(/onchange="onTTSEngineChange\(\)"|addEventListener\('change', onTTSEngineChange\)/g) || []).length, 1);
+  assert.equal(((html + readerScript).match(/onchange="onTTSEngineChange\(\)"|addEventListener\('change', onTTSEngineChange\)/g) || []).length, 1);
 });
 
 test('preload writes run in order, validate input and surface server failures', async () => {

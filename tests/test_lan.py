@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,12 +38,15 @@ class LanTests(unittest.TestCase):
         config["tts"]["gptsovits"]["api_url"] = "http://private-service"
         patches = patch.multiple(server, CONFIG=config, _current_config=lambda: config,
                                  BOOKS_INDEX_FILE=str(root / "index.json"),
+                                 READING_POSITIONS_FILE=root / "reading_positions.json",
                                  TRASH_INDEX=str(root / "trash.json"), _book_cache=server.OrderedDict())
         patches.start()
         self.addCleanup(patches.stop)
         self.app = lan.create_app(lan.private_interface("192.168.1.3/24"))
         self.pc = self.client(self.PC, "127.0.0.1")
         self.phone = self.client(self.MOBILE, "192.168.1.5")
+        self.desktop = TestClient(server.app)
+        self.addCleanup(self.desktop.close)
 
     def client(self, url, ip):
         client = TestClient(self.app, base_url=url, client=(ip, 50000), headers={"origin": url})
@@ -68,6 +72,8 @@ class LanTests(unittest.TestCase):
         self.assertNotIn("data:image/svg+xml", page.text)
         self.assertEqual(self.phone.get("/read/sample_data/0").url.path, "/")
         self.assertEqual(self.phone.get("/api/progress").status_code, 401)
+        self.assertEqual(self.phone.get("/api/reading-position").status_code, 401)
+        self.assertEqual(self.phone.post("/api/reading-position", json={}).status_code, 401)
         self.assertEqual(self.phone.get("/api/tts/speak").status_code, 401)
         self.assertEqual(self.phone.get("/static/css/pair.css").status_code, 200)
 
@@ -166,3 +172,129 @@ class LanTests(unittest.TestCase):
             error = self.phone.get("/api/tts/speak", params=params)
             self.assertEqual(error.status_code, 502)
             self.assertNotIn("private-service", error.text)
+
+    def position(self, mobile=None, **changes):
+        directory = str(self.shelf)
+        key = self.server._progress_storage_key("sample_data", directory)
+        row = dict(book_id="sample_data", directory=mobile or directory, progress_key=mobile or key,
+                   chapter_index=0, chapter_href="one.xhtml", paragraph_index=0,
+                   device_id=("b" if mobile else "a") * 32, device_type="phone" if mobile else "desktop",
+                   offset=0.25, scroll=0.4, read_at=1000)
+        row.update(changes)
+        return row
+
+    def positions(self, client, device):
+        response = client.get("/api/reading-position", params={"device_id": device * 32})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        return response.json()["positions"]
+
+    def test_cross_device_reading_round_trip_leaves_audio_and_local_history_independent(self):
+        key = self.pair().select_one(".resume-link")["data-progress-key"]
+        update = self.position()
+        with patch.object(self.server, "set_reading_progress") as speech:
+            self.assertEqual(self.desktop.post("/api/reading-position", json=update).status_code, 200)
+            self.assertEqual(self.positions(self.desktop, "a"), [])
+            shared, = self.positions(self.phone, "b")
+            self.assertEqual(shared["device_type"], "desktop")
+            self.assertEqual(shared["progress_key"], key)
+            self.assertNotIn("private-shelf", json.dumps(shared))
+            self.assertNotIn("device_id", shared)
+            self.assertNotIn("chapter_href", shared)
+            response = self.phone.get("/read/sample_data/0", params={"dir": key, "handoff": shared["record_id"]})
+            self.assertNotIn("private-shelf", response.text)
+            main = BeautifulSoup(response.text, "html.parser").select_one("#main")
+            anchor = json.loads(main["data-handoff"])
+            self.assertEqual((anchor["paragraph_index"], anchor["offset"], anchor["scroll"]), (0, 0.25, 0.4))
+            self.assertNotIn("device_id", anchor)
+            self.assertEqual(self.phone.post("/api/reading-position", json=self.position(key, scroll=0.85)).status_code, 200)
+            remote, = self.positions(self.desktop, "a")
+            self.assertEqual(remote["device_type"], "phone")
+            self.assertEqual(remote["progress_key"], update["progress_key"])
+            self.assertEqual(self.positions(self.phone, "b"), [shared])
+            response = self.desktop.get("/read/sample_data/0", params={"dir": str(self.shelf), "handoff": remote["record_id"]})
+            main = BeautifulSoup(response.text, "html.parser").select_one("#main")
+            self.assertEqual(json.loads(main["data-handoff"])["scroll"], 0.85)
+            speech.assert_not_called()
+        self.assertNotIn("第一章", self.server.READING_POSITIONS_FILE.read_text(encoding="utf-8"))
+
+    def test_reading_position_validates_copy_device_chapter_and_ranges(self):
+        key = self.pair().select_one(".resume-link")["data-progress-key"]
+        for fields in [dict(progress_key="other"), dict(chapter_href="old.xhtml")]:
+            for client, directory in [(self.desktop, None), (self.phone, key)]:
+                resp = client.post("/api/reading-position", json=self.position(directory, **fields))
+                self.assertEqual(resp.status_code, 409)
+        self.assertEqual(self.phone.post("/api/reading-position", json=self.position(str(self.shelf))).status_code, 404)
+        for fields in [dict(scroll=1.1), dict(offset=-1), dict(paragraph_index=-1),
+                       dict(device_id="123"), dict(device_type="unknown"), dict(text="body")]:
+            self.assertEqual(self.phone.post("/api/reading-position", json=self.position(key, **fields)).status_code, 422)
+        self.assertEqual(self.positions(self.phone, "b"), [])
+        self.assertFalse(self.server.READING_POSITIONS_FILE.exists())
+
+    def test_older_tab_cannot_rewind_handoff_and_changed_chapter_is_resolved_by_href(self):
+        key = self.pair().select_one(".resume-link")["data-progress-key"]
+        for when, offset in [(5000, 0.8), (4000, 0.1)]:
+            self.desktop.post("/api/reading-position", json=self.position(read_at=when, offset=offset))
+        entry, = self.positions(self.phone, "b")
+        path = self.shelf / "sample_data" / "book.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["spine"].insert(0, {**data["spine"][0], "href": "intro.xhtml", "id": "intro"})
+        self.server.write_json_atomic(path, data)
+        params = {"dir": key, "handoff": entry["record_id"]}
+        response = self.phone.get("/read/sample_data/0", params=params)
+        self.assertEqual(response.url.path, "/read/sample_data/1")
+        main = BeautifulSoup(response.text, "html.parser").select_one("#main")
+        record = json.loads(main["data-handoff"])
+        self.assertEqual((record["chapter_index"], record["offset"]), (1, 0.8))
+        self.pair()
+        self.assertEqual(self.positions(self.phone, "b")[0]["chapter_index"], 1)
+        data["spine"].pop()
+        self.server.write_json_atomic(path, data)
+        self.assertEqual(self.positions(self.phone, "b"), [])
+        self.assertNotIn("data-handoff=", self.phone.get("/read/sample_data/0", params=params).text)
+
+    def test_reading_positions_keep_one_latest_record_per_browser_and_bound_history(self):
+        limit = self.server.reading_positions.MAX_DEVICES
+        for i in range(limit + 1):
+            body = self.position(device_id=f"{i:032x}")
+            self.assertEqual(self.desktop.post("/api/reading-position", json=body).status_code, 200)
+        newest, = self.positions(self.desktop, "f")
+        body.update(scroll=0.75, read_at=2000)
+        self.assertEqual(self.desktop.post("/api/reading-position", json=body).status_code, 200)
+        path = self.server.READING_POSITIONS_FILE
+        rows, = json.loads(path.read_text(encoding="utf-8")).values()
+        self.assertEqual([row["device_id"] for row in rows], [f"{i:032x}" for i in range(limit, 0, -1)])
+        self.assertEqual(rows[0]["record_id"], newest["record_id"])
+        self.assertEqual(rows[0]["scroll"], 0.75)
+
+    def test_damaged_handoff_file_is_preserved_and_normal_reading_still_works(self):
+        key = self.pair().select_one(".resume-link")["data-progress-key"]
+        path = self.server.READING_POSITIONS_FILE
+        path.write_bytes(b'{"partial":')
+        self.assertEqual(self.desktop.post("/api/reading-position", json=self.position()).status_code, 503)
+        response = self.phone.get("/api/reading-position", params={"device_id": "b" * 32})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(path.read_bytes(), b'{"partial":')
+        self.assertEqual(self.phone.get("/read/sample_data/0", params={"dir": key}).status_code, 200)
+
+    def test_cache_only_versioned_assets_and_preload_only_chapter_content(self):
+        key = self.pair().select_one(".resume-link")["data-progress-key"]
+        for client, directory in [(self.desktop, str(self.shelf)), (self.phone, key)]:
+            page = client.get("/read/sample_data/0", params={"dir": directory})
+            self.assertEqual(page.headers["cache-control"], "no-store")
+            scripts = BeautifulSoup(page.text, "html.parser").select("script[src]")
+            url = next(tag["src"] for tag in scripts if "/reader.js?" in tag["src"])
+            script = client.get(url, headers={"accept-encoding": "gzip"})
+            self.assertIn("immutable", script.headers["cache-control"])
+            self.assertEqual(script.headers["content-encoding"], "gzip")
+            self.assertNotIn("immutable", client.get(url + "stale").headers.get("cache-control", ""))
+            self.assertIn("function ttsPlay(", script.text)
+            self.assertNotIn("function ttsPlay(", page.text)
+            fragment = client.get("/read/sample_data/0", params={"dir": directory, "fragment": "1"})
+            self.assertEqual(fragment.headers["cache-control"], "no-store")
+            self.assertIn("sandbox", fragment.headers["content-security-policy"])
+            self.assertIn('<div id="book-content">', fragment.text)
+            self.assertIn("第一章", fragment.text)
+            self.assertNotIn("data-tts-config", fragment.text)
+            self.assertNotIn("<script", fragment.text)
+            self.assertLess(len(fragment.content), len(page.content) / 10)

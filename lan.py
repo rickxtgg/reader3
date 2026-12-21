@@ -1,6 +1,5 @@
 """独立的局域网入口：电脑仅在回环地址配对，移动设备只访问已入库的书。"""
 import argparse
-import hashlib
 import ipaddress
 import os
 import secrets
@@ -14,10 +13,11 @@ import segno
 import uvicorn
 from fastapi import FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import server
+import reading_positions
+from reading_positions import book_key as public_key
 
 PORT = 8124
 LOCAL = "127.0.0.1"
@@ -88,10 +88,6 @@ class Pairing:
         return None
 
 
-def public_key(value):
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
-
-
 class Catalog:
     """移动端只提交目录代号，磁盘路径从当前书库取得。"""
     def __init__(self):
@@ -138,7 +134,7 @@ def create_app(interface):
     catalog = Catalog()
     host = f"{interface.ip}:{PORT}"
     url = f"http://{host}/"
-    app.mount("/static", StaticFiles(directory=server.APP_DIR / "static"), name="static")
+    server.install_assets(app)
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -165,16 +161,17 @@ def create_app(interface):
                     return RedirectResponse("/", status_code=303)
                 return Response(status_code=401)
         response = await call_next(request)
-        response.headers["Cache-Control"] = "no-store"
+        if not path.startswith("/static/") or "Cache-Control" not in response.headers:
+            response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "same-origin"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = (
+        response.headers.setdefault("Content-Security-Policy", (
             "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; "
             "form-action 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
             "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https:; font-src 'self' https:"
             if not path.endswith(".svg") else "default-src 'none'; style-src 'unsafe-inline'; sandbox"
-        )
+        ))
         return response
 
     def pair_page(request, error=None):
@@ -260,12 +257,26 @@ def create_app(interface):
 
     @app.get("/read/{book_id}/{chapter_index}")
     async def chapter(request: Request, book_id: str, chapter_index: int, directory: str = Query(alias="dir")):
-        _, book = catalog.load(book_id, directory)
+        item, book = catalog.load(book_id, directory)
         config = server._current_config()["tts"]
         settings = {"lan": True, "default_engine": config.get("default_engine", "edge"),
                     "preload_count": 2, "edge": {k: v for k, v in config.get("edge", {}).items()
                                                    if k in {"voice", "rate", "volume", "pitch"}}}
-        return server.render_chapter(request, book, book_id, chapter_index, directory, directory, settings, lan=True)
+        return server.render_chapter(request, book, book_id, chapter_index, directory, directory, settings,
+                                     lan=True, storage_key=item["progress_key"])
+
+    @app.get("/api/reading-position")
+    async def positions(device_id: reading_positions.DeviceID):
+        if catalog.revision != server._shelf_revision():
+            catalog.refresh()
+        return server.list_reading_positions(device_id, catalog.entries.values(), lan=True)
+
+    @app.post("/api/reading-position")
+    async def update_position(data: reading_positions.Update):
+        if data.progress_key != data.directory:
+            raise HTTPException(409, "书籍已变更")
+        item, book = catalog.load(data.book_id, data.directory)
+        return server.store_reading_position(data, book, item["location"], item["progress_key"])
 
     @app.get("/api/progress")
     async def progress(book_id: str, directory: str, progress_key: str):

@@ -227,6 +227,32 @@ input[type=checkbox] { flex: none; cursor: pointer; width: 16px; height: 16px; m
 .book-meta { font-size: 12px; margin-block: auto 0; padding-top: 12px; flex-wrap: wrap; row-gap: 3px; }
 .audio-meta { gap: 4px; text-wrap: balance; overflow-wrap: anywhere; }
 .audio-meta .icon, .book-actions .icon { width: 15px; height: 15px; }
+.handoff {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1px 8px;
+    border-radius: 8px;
+    padding: 7px 10px;
+    min-height: 42px;
+    color: var(--accent);
+    background: var(--soft);
+    overflow-wrap: anywhere;
+}
+.handoff:hover { box-shadow: inset 0 0 0 1px var(--accent); }
+.handoff-device { font-weight: 600; }
+.handoff-position { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.handoff .icon { width: 15px; height: 15px; margin-left: auto; }
+/* 书卡的普通阅读入口覆盖整卡，接读热区需单独位于其上。 */
+.book-card .handoff {
+    position: relative;
+    z-index: 1;
+    margin-top: 9px;
+    padding-right: 26px;
+    font-size: 13px;
+}
+.book-card .handoff .icon { position: absolute; right: 8px; }
+.book-data .handoff { margin-bottom: 18px; }
 .book-actions { display: flex; align-items: center; justify-content: space-between; margin: 6px 0 -6px; }
 .btn, .resume-link { padding: 0; font-size: 13px; font-weight: 600; }
 .book-actions a::after, .select-book { content: ''; position: absolute; inset: 0; }
@@ -237,7 +263,7 @@ input[type=checkbox] { flex: none; cursor: pointer; width: 16px; height: 16px; m
 .select-book input { position: absolute; top: 10px; right: 10px; width: 19px; height: 19px; }
 .managing .select-book { display: block; }
 .managing .book-card:has(:checked) { border-color: var(--accent); background: var(--soft); }
-.managing .book-actions { display: none; }
+.managing .book-actions, .managing .book-card .handoff { display: none; }
 .managing .book-card { padding-right: 36px; }
 
 .list-view .book-grid { grid-template-columns: minmax(0, 1fr); gap: 0; border-top: 1px solid var(--line); }
@@ -253,7 +279,8 @@ input[type=checkbox] { flex: none; cursor: pointer; width: 16px; height: 16px; m
 .list-view .book-card .cover { width: 58px; }
 .list-view .book-copy { display: grid; align-content: center; align-items: center; grid-template-columns: minmax(0,1fr) auto; column-gap: 18px; }
 .list-view .book-copy > * { grid-column: 1; }
-.list-view .book-actions { grid-area: 1 / 2 / 4 / 3; gap: 20px; margin: 0; }
+.list-view .book-actions { grid-area: 1 / 2 / 5 / 3; gap: 20px; margin: 0; }
+.list-view .book-card .handoff { justify-self: start; }
 .list-view .book-meta { padding-top: 5px; }
 .list-view.managing .book-card { padding-right: 38px; }
 .list-view .select-book input { top: calc(50% - 10px); }
@@ -382,6 +409,8 @@ small { display: block; color: var(--muted); font-size: 12px; }
     .book-card { padding: 12px; gap: 10px; }
     body:not(.list-view) .book-card .cover { width: min(110px, 86%); }
     .book-actions { margin-top: 2px; }
+    .book-card .handoff { font-size: 12px; padding: 6px 8px; }
+    .book-card .handoff .icon { display: none; }
 }
 @media (max-width: 440px) {
     .recent-cover .cover { width: 74px; }
@@ -389,6 +418,7 @@ small { display: block; color: var(--muted); font-size: 12px; }
     .recent-meta .progress-track, #manage .icon { display: none; }
     .recent-meta, .eyebrow { font-size: 12px; }
     .book-meta { font-size: 11px; }
+    .book-card .handoff-position { font-size: 11px; }
     #batch { padding-inline: 10px 0; gap: 6px; }
     .panel-body { padding: 20px 16px; }
 }

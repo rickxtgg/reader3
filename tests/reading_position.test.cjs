@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 const source = readFileSync(path.join(__dirname, '../static/js/reading-position.js'), 'utf8');
 const ui = readFileSync(path.join(__dirname, '../static/js/ui.js'), 'utf8');
-const reader = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
+const reader = readFileSync(path.join(__dirname, '../static/js/reader.js'), 'utf8');
 
 function page(storage, shelf, chapter = 1, restore = true, navigation = {}) {
   const events = {};

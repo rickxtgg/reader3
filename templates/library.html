@@ -1,12 +1,15 @@
+{% if asset_url is not defined %}
+    {% macro asset_url(path) %}/static/{{ path }}{% endmacro %}
+{% endif -%}
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>我的书库</title>
-    <link rel="stylesheet" href="/static/css/theme.css">
-    <link rel="stylesheet" href="/static/css/library.css">
-    <link rel="stylesheet" href="/static/css/dialogs.css">
+    <link rel="stylesheet" href="{{ asset_url('css/theme.css') }}">
+    <link rel="stylesheet" href="{{ asset_url('css/library.css') }}">
+    <link rel="stylesheet" href="{{ asset_url('css/dialogs.css') }}">
 </head>
 <body>
     {% macro icon(name) -%}
@@ -54,10 +57,10 @@
         <section id="recent" aria-label="最近阅读" hidden>
             <div class="recent-cover"></div>
             <div class="recent-text">
-                <div class="eyebrow">{{ icon('mark') }}最近阅读</div>
+                <div class="eyebrow">{{ icon('mark') }}<span>最近阅读</span></div>
                 <h2></h2>
                 <div class="recent-meta"><span></span><div class="progress-track"><div class="progress-fill"></div></div></div>
-                <a class="primary" id="continue-link">继续阅读 {{ icon('arrow') }}</a>
+                <a class="primary" id="continue-link"><span>继续阅读</span> {{ icon('arrow') }}</a>
             </div>
         </section>
         <div class="collection-header">
@@ -79,6 +82,9 @@
         </div>
         {% endif %}
 
+        <template id="handoff-template">
+            <a class="handoff"><span class="handoff-device"></span><span class="handoff-position"></span>{{ icon('arrow') }}</a>
+        </template>
         <div id="book-cards" data-library-revision="{{ library_revision }}">
             {% if not books %}
             <div class="empty-msg">
@@ -219,9 +225,9 @@
     {% endcall %}
     {% endif %}
 
-    <script src="/static/js/dialogs.js"></script>
-    <script src="/static/js/library.js"></script>
-    <script src="/static/js/reading-position.js?v=2"></script>
+    <script src="{{ asset_url('js/dialogs.js') }}"></script>
+    <script src="{{ asset_url('js/library.js') }}"></script>
+    <script src="{{ asset_url('js/reading-position.js') }}"></script>
     <script>
         if (window.ReadingPosition) {
             function refreshPositions() {

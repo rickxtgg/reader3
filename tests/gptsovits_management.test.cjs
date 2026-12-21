@@ -4,9 +4,9 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const template = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
-const code = template.slice(template.indexOf('// GPT-SoVITS 模型预设选择'),
-                            template.indexOf('// 页面加载时尝试加载训练模型列表'));
+const readerScript = readFileSync(path.join(__dirname, '../static/js/reader.js'), 'utf8');
+const code = readerScript.slice(readerScript.indexOf('// GPT-SoVITS 模型预设选择'),
+                                readerScript.indexOf('// 页面加载时尝试加载训练模型列表'));
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 
 function reader() {

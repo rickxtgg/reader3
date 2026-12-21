@@ -36,7 +36,9 @@ from fastapi import FastAPI, Request, HTTPException, Query, UploadFile, File, Fo
 from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse, StreamingResponse, Response
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 
+import reading_positions
 from book_index_utils import add_book_to_index as shared_add_book_to_index
 from book_index_utils import book_entry_key as _book_seen_key, split_book_entries
 from book_index_utils import clean_path, file_lock, file_version, fit_import_stem, read_book_index, write_json_atomic
@@ -49,8 +51,32 @@ app = FastAPI()
 APP_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=APP_DIR / "templates")
 
-# 提供静态资源服务
-app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
+def _asset_version(stat):
+    return f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
+
+
+def asset_url(path: str):
+    return f"/static/{path}?v={_asset_version((APP_DIR / 'static' / path).stat())}"
+
+
+class ReaderAssets(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        stat = getattr(response, "stat_result", None)
+        version = Request(scope).query_params.get("v")
+        if (stat and path.endswith((".js", ".css")) and version == _asset_version(stat)):
+            response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+        return response
+
+
+def install_assets(application):
+    assets = ReaderAssets(directory=APP_DIR / "static")
+    # 只压缩静态文件，避免改变流式朗读音频的分块与延迟。
+    application.mount("/static", GZipMiddleware(assets, minimum_size=1024, compresslevel=5), name="static")
+
+
+templates.env.globals["asset_url"] = asset_url
+install_assets(app)
 
 """
 模块结构:
@@ -68,6 +94,7 @@ app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
 # === 配置管理 ===
 
 CONFIG_FILE = "config.json"
+READING_POSITIONS_FILE = Path("reading_positions.json")
 DEFAULT_CONFIG = {
     "book_directories": ["."],
     "tts": {
@@ -1370,12 +1397,70 @@ async def library_view(request: Request):
     """列出所有已处理的书籍"""
     revision = _shelf_revision()
     books = scan_all_books()
+    app.state.position_shelf = revision, books
     return templates.TemplateResponse(request, "library.html", {
         "books": books,
         "library_revision": revision,
         # 目录标签仅显示配置中的目录
         "directories_config": _configured_book_directories()
     })
+
+
+def list_reading_positions(device_id, books, *, lan=False):
+    # 只匹配当前书架，移动端不返回电脑路径、设备 ID 或原章节文件名。
+    records = dict(reading_positions.latest(READING_POSITIONS_FILE, device_id))
+    result = []
+    for item in books:
+        public = reading_positions.book_key(item["progress_key"])
+        record = records.get(public)
+        if not record:
+            continue
+        chapter = record.chapter_index
+        if record.revision != item["revision"]:
+            book = load_book_cached(item["id"], item["location"], fallback=False)
+            chapter = book and _resolve_progress_chapter(book, chapter, record.chapter_href)
+            if chapter is None:
+                continue
+        result.append({
+            "progress_key": public if lan else item["progress_key"],
+            "device_type": record.device_type, "record_id": record.record_id,
+            "chapter_index": chapter, "paragraph_index": record.paragraph_index,
+            "updated_at": record.updated_at,
+        })
+    return {"positions": result}
+
+
+def store_reading_position(data, book, directory, storage_key):
+    chapter = _resolve_progress_chapter(book, data.chapter_index, data.chapter_href)
+    if chapter is None or book.spine[chapter].href != data.chapter_href:
+        raise HTTPException(409, "书籍章节已变更")
+    revision = _file_revision(Path(directory) / data.book_id / "book.json")
+    if revision == "missing":
+        raise HTTPException(409, "书籍已不可用")
+    reading_positions.save(READING_POSITIONS_FILE, storage_key, data, chapter, revision)
+    return {"success": True}
+
+
+@app.get("/api/reading-position")
+async def reading_position_list(device_id: reading_positions.DeviceID, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    revision = _shelf_revision()
+    cached = getattr(app.state, "position_shelf", None)
+    if cached is None or cached[0] != revision:
+        cached = revision, scan_all_books()
+        app.state.position_shelf = cached
+    return list_reading_positions(device_id, cached[1])
+
+
+@app.post("/api/reading-position")
+async def update_reading_position(data: reading_positions.Update):
+    directory = _progress_directories(data.book_id, data.directory)[0]
+    book_id = _disk_book_id(data.book_id, directory)
+    storage_key = _progress_storage_key(book_id, directory)
+    book = load_book_cached(book_id, directory, fallback=False) if storage_key == data.progress_key else None
+    if not book:
+        raise HTTPException(409, "书籍已变更")
+    return store_reading_position(data, book, directory, storage_key)
 
 
 @app.get("/read/{book_id}/images/{image_name}")
@@ -1525,9 +1610,23 @@ async def read_chapter(
 
 
 def render_chapter(request: Request, book: Book, book_id: str, chapter_index: int,
-                   public_dir: str, progress_key: str, tts_config: dict, *, lan: bool = False):
+                   public_dir: str, progress_key: str, tts_config: dict, *, lan: bool = False,
+                   storage_key: Optional[str] = None):
     """两种入口共用排版。局域网只传目录代号和可公开的朗读选项。"""
     dir_q = ("?dir=" + quote(public_dir, safe="")) if public_dir else ""
+    params = request.query_params
+    fragment = params.get("fragment") == "1"
+    handoff = None
+    if "handoff" in params and not fragment:
+        record = reading_positions.lookup(READING_POSITIONS_FILE, storage_key or progress_key, params["handoff"])
+        if record:
+            actual = _resolve_progress_chapter(book, record.chapter_index, record.chapter_href)
+            if actual is not None:
+                if actual != chapter_index:
+                    target = f"/read/{quote(book_id, safe='')}/{actual}{dir_q}"
+                    return RedirectResponse(target + ("&" if dir_q else "?") + "handoff=" + record.record_id,
+                                            status_code=302, headers={"Cache-Control": "no-store"})
+                handoff = {**record.public(), "chapter_index": actual}
 
     if chapter_index < 0 or chapter_index >= len(book.spine):
         raise HTTPException(status_code=404, detail="章节未找到")
@@ -1537,8 +1636,13 @@ def render_chapter(request: Request, book: Book, book_id: str, chapter_index: in
     next_idx = chapter_index + 1 if chapter_index < len(book.spine) - 1 else None
 
     content_html = _rewrite_chapter_images(book_id, book.images, current_chapter.href, current_chapter.content, dir_q)
+    if fragment:
+        return HTMLResponse('<div id="book-content">' + content_html + '</div>', headers={
+            "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; sandbox",
+        })
 
     return templates.TemplateResponse(request, "reader.html", {
+        "handoff": handoff,
         "book": book,
         "current_chapter": current_chapter,
         "chapter_index": chapter_index,
@@ -1552,7 +1656,7 @@ def render_chapter(request: Request, book: Book, book_id: str, chapter_index: in
         "tts_config": tts_config,
         "content_html": content_html,
         "chapter_title": chapter_title_from_toc(book, chapter_index),
-    })
+    }, headers={"Cache-Control": "no-store"})
 
 
 

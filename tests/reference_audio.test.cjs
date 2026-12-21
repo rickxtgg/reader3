@@ -4,11 +4,11 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const template = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
+const readerScript = readFileSync(path.join(__dirname, '../static/js/reader.js'), 'utf8');
 function section(start, end) {
-  const a = template.indexOf(start), b = template.indexOf(end, a);
+  const a = readerScript.indexOf(start), b = end ? readerScript.indexOf(end, a) : readerScript.length;
   assert.ok(a >= 0 && b > a);
-  return template.slice(a, b);
+  return readerScript.slice(a, b);
 }
 
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
@@ -35,7 +35,7 @@ function reader(saved = []) {
   page.window = page;
   vm.runInNewContext([
     section('async function readTTSResponse(', 'function loadTTSSettings('),
-    section('async function loadIndexTTSUploadedAudios(', '</script>'),
+    section('async function loadIndexTTSUploadedAudios('),
   ].join('\n'), page);
   return page;
 }

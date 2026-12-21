@@ -4,12 +4,12 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const html = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
+const readerScript = readFileSync(path.join(__dirname, '../static/js/reader.js'), 'utf8');
 function section(start, end) {
-  const first = html.indexOf(start);
-  const last = html.indexOf(end, first);
+  const first = readerScript.indexOf(start);
+  const last = readerScript.indexOf(end, first);
   assert.ok(first >= 0 && last > first);
-  return html.slice(first, last);
+  return readerScript.slice(first, last);
 }
 
 function reader() {
@@ -544,6 +544,37 @@ test('resume from the last paragraph can preload the following chapter', async (
   assert.deepEqual([...page.evaluate('ttsFetchQueue')], [2]);
   page.evaluate('ttsFetchQueue.shift(); checkStartNextChapterPreload()');
   assert.equal(preloads, 1);
+});
+
+test('next chapter preload requests only the body and stops after finding enough usable paragraphs', async () => {
+  const page = reader();
+  page.evaluate(section('function bookReadUrl(', 'function progressQuery('));
+  const requested = [], examined = [], queued = [];
+  const paragraphs = ['skip', 'body', 'unused'].map(text => ({ text, querySelector: () => null }));
+  Object.assign(page, {
+    BOOK_ID: 'reader#1', BOOK_DIR: 'shelf & 1', TTS_PARAGRAPH_SELECTORS: 'p',
+    fetch: async url => {
+      requested.push(new URL(url, 'http://test/'));
+      return { ok: true, text: async () => '<div id="book-content"></div>' };
+    },
+    DOMParser: class {
+      parseFromString() {
+        return { getElementById: id => id === 'book-content' && { querySelectorAll: () => paragraphs } };
+      }
+    },
+    shouldSkipElement({ text }) { examined.push(text); return text === 'skip'; },
+    extractTextFromElement: element => element.text,
+    cleanTextForTTS: text => text.toUpperCase(),
+    setInterval: () => 1,
+  });
+  page.TTS.startPreloadQueue = items => queued.push(...items);
+  page.evaluate('ttsIsPlaying = true; TTS_PRELOAD_COUNT = 1');
+  await page.preloadNextChapter();
+  assert.equal(requested.length, 1);
+  assert.equal(requested[0].pathname, '/read/reader%231/1');
+  assert.deepEqual(Object.fromEntries(requested[0].searchParams), { dir: 'shelf & 1', fragment: '1' });
+  assert.deepEqual(examined, ['skip', 'body']);
+  assert.deepEqual(queued, ['BODY']);
 });
 
 test('stopping cancels an outstanding next chapter preload', async () => {

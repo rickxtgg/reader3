@@ -6,6 +6,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const source = readFileSync(path.join(__dirname, '../static/js/tts-engine.js'), 'utf8');
+const readerScript = readFileSync(path.join(__dirname, '../static/js/reader.js'), 'utf8');
 const originalVoice = 'engine=edge&voice=A';
 const changedVoice = 'engine=edge&voice=B';
 
@@ -34,13 +35,12 @@ test('invalid cache limits never purge entries or replace the saved settings', a
   for (const bad of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
     assert.equal(tts.setPreloadLimits({ maxItems: bad, maxTotalMB: 1 }), false);
   }
-  const html = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
   const inputs = { 'tts-preload-max-items': { value: '10' }, 'tts-preload-max-mb': { value: '512' } };
   page.document = { getElementById: id => inputs[id] };
   page.refreshOpenPreloadPanel = () => {};
   page.updateTTSStatus = message => { page.status = message; };
-  vm.runInNewContext(html.slice(html.indexOf('async function applyPreloadLimits()'),
-    html.indexOf('async function showLocalPreloadStats()')), page);
+  vm.runInNewContext(readerScript.slice(readerScript.indexOf('async function applyPreloadLimits()'),
+    readerScript.indexOf('async function showLocalPreloadStats()')), page);
   let runs = 0;
   tts.enforceLimits = async () => { runs++; return false; };
   for (const value of ['-1', '0.75', '', 'NaN']) {
@@ -124,7 +124,6 @@ test('an unreadable database cannot be reported as zero cached entries', async (
 });
 
 test('a slow previous filter cannot replace the visible list of deletable items', async () => {
-  const html = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
   const panel = { style: {} };
   const pending = [];
   const page = {
@@ -134,8 +133,8 @@ test('a slow previous filter cannot replace the visible list of deletable items'
     renderPreloadDetail: rows => { panel.innerHTML = rows.join(','); },
   };
   page.window = page;
-  vm.runInNewContext(html.slice(html.indexOf('let preloadDetailRevision ='),
-    html.indexOf('function renderPreloadDetail(')), page);
+  vm.runInNewContext(readerScript.slice(readerScript.indexOf('let preloadDetailRevision ='),
+    readerScript.indexOf('function renderPreloadDetail(')), page);
   const first = page.openPreloadDetailPanel();
   const second = page.openPreloadDetailPanel();
   pending[1](['new']);
@@ -198,7 +197,6 @@ test('filtered memory cleanup distinguishes both book directory and voice engine
 });
 
 test('filtered cleanup applies only to the scope shown when confirmation opened', async () => {
-  const html = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
   const fields = {
     'tts-preload-filter': { value: 'book_engine', selectedOptions: [{ textContent: '当前书籍+引擎' }] },
     'tts-engine': { value: 'edge' },
@@ -214,8 +212,8 @@ test('filtered cleanup applies only to the scope shown when confirmation opened'
     refreshOpenPreloadPanel() {}, updateTTSStatus() {},
   };
   page.window = page;
-  vm.runInNewContext(html.slice(html.indexOf('function getSelectedPreloadFilter()'),
-    html.indexOf('function refreshOpenPreloadPanel()')), page);
+  vm.runInNewContext(readerScript.slice(readerScript.indexOf('function getSelectedPreloadFilter()'),
+    readerScript.indexOf('function refreshOpenPreloadPanel()')), page);
   const pending = page.clearFilteredPreloadCache();
   fields['tts-preload-filter'].value = 'all';
   fields['tts-engine'].value = 'indextts';
@@ -226,7 +224,6 @@ test('filtered cleanup applies only to the scope shown when confirmation opened'
 });
 
 test('clear all confirms before stopping and reports an incomplete server deletion', async () => {
-  const html = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
   const calls = [];
   const page = {
     Dialogs: { confirm: () => false }, ttsStop: async () => calls.push('stop'),
@@ -236,8 +233,8 @@ test('clear all confirms before stopping and reports an incomplete server deleti
     updateTTSStatus: status => calls.push(status),
   };
   page.window = page;
-  vm.runInNewContext(html.slice(html.indexOf('async function clearTTSCache()'),
-    html.indexOf('window.clearTTSCache =')), page);
+  vm.runInNewContext(readerScript.slice(readerScript.indexOf('async function clearTTSCache()'),
+    readerScript.indexOf('window.clearTTSCache =')), page);
   await page.clearTTSCache();
   assert.deepEqual(calls, []);
   page.Dialogs.confirm = () => true;

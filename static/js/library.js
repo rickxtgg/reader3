@@ -51,6 +51,7 @@ window.Shelf = (() => {
   function showDetails(card) {
     const content = byId('detail-content');
     content.replaceChildren();
+    content.dataset.bookKey = card.querySelector('.resume-link').dataset.progressKey;
     for (const selector of ['.cover', '.book-title', '.author', '.book-data', '.resume-link', '.btn']) {
       const node = card.querySelector(selector).cloneNode(true);
       if (selector === '.resume-link') {
@@ -63,7 +64,10 @@ window.Shelf = (() => {
       node.hidden = false;
       content.append(node);
     }
+    const handoff = card.querySelector('.handoff');
+    if (handoff) content.querySelector('.book-data').append(handoff.cloneNode(true));
     open('book-panel');
+    refreshHandoffs();
   }
   document.addEventListener('click', event => {
     const trigger = event.target.closest('[data-panel]');
@@ -72,25 +76,127 @@ window.Shelf = (() => {
     if (detail) showDetails(detail.closest('.book-card'));
   });
 
-  // 续读只取本机保存过滚动位置的书。服务端记录的是独立的朗读进度。
-  function showRecent() {
+  // 本机最近阅读优先。首次用新设备打开书架时，在同一位置提供其他设备的接读入口。
+  function showRecent(remoteOnly = false) {
     let latest;
     for (const link of document.querySelectorAll('.book-card .resume-link:not([hidden])')) {
       if (!latest || Number(link.dataset.lastRead) > Number(latest.dataset.lastRead)) latest = link;
     }
+    const local = Boolean(latest);
+    if (local && remoteOnly) return;
+    if (!local) {
+      for (const link of document.querySelectorAll('.book-card .handoff')) {
+        if (!latest || Number(link.dataset.updatedAt) > Number(latest.dataset.updatedAt)) latest = link;
+      }
+    }
     recent.hidden = !latest;
     if (!latest) return;
     const card = latest.closest('.book-card');
-    const chapter = Number(new URL(latest.href).searchParams.get('resume_chapter')) + 1;
-    const count = Number(latest.dataset.chapters);
+    const meta = recent.querySelector('.recent-meta span');
+    const bar = recent.querySelector('.progress-track');
+    recent.querySelector('.eyebrow span').textContent = local ? '最近阅读' : '其他设备最近阅读';
+    byId('continue-link').querySelector('span').textContent = local ? '继续阅读' : latest.querySelector('.handoff-device').textContent;
     recent.querySelector('.recent-cover').replaceChildren(card.querySelector('.cover').cloneNode(true));
     recent.querySelector('h2').textContent = card.querySelector('.book-title').textContent;
-    recent.querySelector('.recent-meta span').textContent = chapter <= count
-      ? `第 ${chapter} 节 / 共 ${count} 节` : `共 ${count} 节`;
-    recent.querySelector('.progress-track').hidden = !count || chapter > count;
-    recent.querySelector('.progress-fill').style.width = (chapter / count * 100) + '%';
+    if (local) {
+      const chapter = Number(new URL(latest.href).searchParams.get('resume_chapter')) + 1;
+      const count = Number(latest.dataset.chapters);
+      meta.textContent = chapter <= count ? `第 ${chapter} 节 / 共 ${count} 节` : `共 ${count} 节`;
+      bar.hidden = !count || chapter > count;
+      if (!bar.hidden) recent.querySelector('.progress-fill').style.width = (chapter / count * 100) + '%';
+    } else {
+      meta.textContent = latest.querySelector('.handoff-position').textContent;
+      bar.hidden = true;
+    }
     byId('continue-link').href = latest.href;
   }
+
+  const devices = new Map([['desktop', '电脑'], ['phone', '手机'], ['tablet', '平板']]);
+  const validIndex = value => Number.isSafeInteger(value) && value >= 0;
+  function updateHandoff(parent, row, href) {
+    let link = parent.querySelector('.handoff');
+    if (!row) {
+      link?.remove();
+      return;
+    }
+    // 位置刷新时复用链接，保留书卡和详情内的键盘焦点。
+    if (!link) {
+      link = byId('handoff-template').content.firstElementChild.cloneNode(true);
+      const actions = parent.querySelector('.book-actions');
+      if (actions) actions.before(link);
+      else parent.append(link);
+    }
+    link.href = href;
+    link.dataset.updatedAt = row.updated_at;
+    link.querySelector('.handoff-device').textContent = '接着' + devices.get(row.device_type) + '读';
+    link.querySelector('.handoff-position').textContent = `第 ${row.chapter_index + 1} 节` +
+      (row.paragraph_index === null ? '' : ` · 第 ${row.paragraph_index + 1} 段`);
+  }
+
+  function renderHandoffs(positions) {
+    const entries = new Map();
+    for (const row of positions) {
+      if (!devices.has(row?.device_type) || typeof row.record_id !== 'string' || !/^[a-f0-9]{32}$/.test(row.record_id) ||
+          !validIndex(row.chapter_index) || (row.paragraph_index !== null && !validIndex(row.paragraph_index)) ||
+          !Number.isFinite(row.updated_at)) continue;
+      entries.set(row.progress_key, row);
+    }
+    const details = byId('detail-content');
+    let detailRow, detailUrl;
+    for (const card of cards()) {
+      const local = card.querySelector('.resume-link');
+      const row = entries.get(local.dataset.progressKey);
+      if (!row || row.chapter_index >= Number(local.dataset.chapters)) {
+        updateHandoff(card, null);
+        continue;
+      }
+      // 书名相同的副本可能来自不同目录。只使用当前书卡已给出的本机目录或局域网代号。
+      const url = new URL(local.href);
+      url.pathname += '/' + row.chapter_index;
+      url.searchParams.delete('resume_chapter');
+      url.searchParams.delete('resume_href');
+      url.searchParams.set('handoff', row.record_id);
+      updateHandoff(card, row, url.href);
+      if (details.dataset.bookKey === row.progress_key) {
+        detailRow = row;
+        detailUrl = url.href;
+      }
+    }
+    if (byId('book-panel').open) updateHandoff(details.querySelector('.book-data'), detailRow, detailUrl);
+    showRecent(true);
+  }
+
+  // 书架、详情共享一次批量请求。本机其他标签滚动引发的 storage 事件只更新本机位置。
+  let fetchedGrid, lastRequest = 0, generation = 0;
+  async function refreshHandoffs() {
+    const grid = byId('book-cards');
+    if (document.hidden || !window.ReadingPosition?.deviceId || !grid.querySelector('.resume-link')) return;
+    if (grid === fetchedGrid && Date.now() - lastRequest < 3000) return;
+    fetchedGrid = grid;
+    lastRequest = Date.now();
+    const request = ++generation;
+    const device = window.ReadingPosition.deviceId();
+    if (!device) return renderHandoffs([]);
+    let data;
+    try {
+      const response = await fetch('/api/reading-position?device_id=' + encodeURIComponent(device), {
+        cache: 'no-store', signal: window.AbortSignal?.timeout?.(10000),
+      });
+      data = response.ok ? await response.json() : null;
+    } catch { return; } // 网络暂时不可用时，仍可使用书库和本机记录。
+    if (request === generation && grid === byId('book-cards')) {
+      renderHandoffs(Array.isArray(data?.positions) ? data.positions : []);
+    }
+  }
+  window.addEventListener('focus', refreshHandoffs);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) fetchedGrid = null;
+    else refreshHandoffs();
+  });
+  window.addEventListener('pagehide', () => {
+    generation++;
+    fetchedGrid = null;
+  });
 
   function updateSelection(visible) {
     const count = visible.filter(card => checked(card).checked).length;
@@ -145,6 +251,7 @@ window.Shelf = (() => {
     if (batch && !batch.hidden && !cards().length) manage.click();
     showRecent();
     filter();
+    if (fetchedGrid !== byId('book-cards')) refreshHandoffs();
   }
   return { open, refresh };
 })();

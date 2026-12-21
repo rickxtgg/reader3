@@ -15,6 +15,8 @@ wheels/
 # Local bookshelf, reading history, speech samples and generated audio
 /config.json
 /config.json.bak
+/reading_positions.json
+/reading_positions.json.lock
 /books_index.json
 /books_index.json.bak
 /trash_index.json
