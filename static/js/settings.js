@@ -99,6 +99,7 @@
     syncControls();
     const settings = {
       autoAdvance: ttsAutoAdvance,
+      follow: control('tts-follow').checked,
       skipToc: ttsSkipToc,
       skipCopyright: ttsSkipCopyright,
       preload: TTS_PRELOAD_COUNT,
@@ -124,6 +125,7 @@
       showMessage('warn', '无法读取本地朗读设置，已使用服务端默认值');
     }
     control('tts-auto-advance').checked = settings.autoAdvance !== false;
+    control('tts-follow').checked = settings.follow !== false;
     control('tts-skip-toc').checked = settings.skipToc !== false;
     control('tts-skip-copyright').checked = settings.skipCopyright !== false;
     if (!SERVER_TTS_CONFIG.lan) control('tts-upload-to-server').checked = !!settings.uploadToServer;

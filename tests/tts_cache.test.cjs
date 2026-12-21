@@ -87,26 +87,240 @@ test('discarding broken audio evicts only that preload even without IndexedDB', 
   assert.equal(await tts.getPreloadBlobByText('b', originalVoice), healthy);
 });
 
-test('discarding a stored preload keeps the same audio in a different book directory', async () => {
-  const keys = new Set();
-  const indexedDB = { open() {
-    const request = { result: { transaction(name, mode) {
-      assert.equal(name, 'blobs');
-      assert.equal(mode, 'readwrite');
-      const tx = { objectStore: () => keys };
-      queueMicrotask(() => tx.oncomplete());
-      return tx;
-    } } };
-    queueMicrotask(() => request.onsuccess());
-    return request;
+// Transactional in-memory fixture. Requests queued by callbacks run before commit,
+// concurrent transactions see the latest committed snapshot, and abort discards all writes.
+function cacheDB(legacy) {
+  const stores = {};
+  if (legacy) stores.blobs = new Map(legacy.map(row => [row.key, row]));
+  const io = { blobReads: 0, blobWrites: 0, scans: 0, visits: 0 };
+  function transaction() {
+    const work = [];
+    let aborted = false;
+    function enqueue(action) {
+      const req = {};
+      work.push(() => { req.result = action(); req.onsuccess?.(); });
+      return req;
+    }
+    function objectStore(name) {
+      const table = () => stores[name];
+      function read(row) {
+        if (name === 'blobs') io.blobReads++;
+        return row && { ...row };
+      }
+      function cursor(orderBy) {
+        let rows;
+        const req = {};
+        function visit() {
+          if (!rows) {
+            rows = [...table().values()];
+            if (orderBy) rows.sort((a, b) => a[orderBy] - b[orderBy]);
+          }
+          const value = rows.shift();
+          if (value) io.visits++;
+          req.result = value ? { value: read(value), continue() { work.push(visit); } } : null;
+          req.onsuccess();
+        }
+        work.push(visit);
+        return req;
+      }
+      return {
+        put(value, key = value.key) {
+          const snapshot = { ...value };
+          if (name === 'blobs') io.blobWrites++;
+          return enqueue(() => table().set(key, snapshot));
+        },
+        get: key => enqueue(() => read(table().get(key))),
+        delete: key => enqueue(() => table().delete(key)),
+        clear: () => enqueue(() => table().clear()),
+        getAll: () => enqueue(() => { io.scans++; return [...table().values()].map(read); }),
+        openCursor: () => cursor(),
+        createIndex: (id, key) => assert.equal(id, key),
+        index: id => ({ openCursor: () => cursor(id) }),
+      };
+    }
+    const tx = { objectStore, abort() { aborted = true; } };
+    queueMicrotask(() => {
+      const snapshot = Object.fromEntries(Object.entries(stores).map(([k, v]) => [k, new Map(v)]));
+      for (const action of work) if (!aborted) action();
+      if (aborted || indexedDB.abortNext) {
+        indexedDB.abortNext = false;
+        Object.assign(stores, snapshot);
+        tx.onabort();
+      } else tx.oncomplete();
+    });
+    return tx;
+  }
+  const indexedDB = { stores, io, opens: 0, open(name, version) {
+    indexedDB.opens++;
+    assert.equal(name, 'ttsPreload');
+    assert.equal(version, 2);
+    const db = { transaction, objectStoreNames: { contains: key => key in stores } };
+    const req = { result: db };
+    function upgrade() {
+      if (stores.entries) return req.onsuccess();
+      req.transaction = transaction();
+      req.transaction.oncomplete = () => req.onsuccess();
+      db.createObjectStore = key => {
+        stores[key] = new Map();
+        return req.transaction.objectStore(key);
+      };
+      req.onupgradeneeded();
+    }
+    if (indexedDB.blocked) {
+      indexedDB.resume = upgrade;
+      indexedDB.fail = () => req.onerror();
+      queueMicrotask(() => req.onblocked());
+    } else queueMicrotask(upgrade);
+    return req;
   } };
+  return indexedDB;
+}
+
+test('discarding a stored preload keeps the same audio in a different book directory', async () => {
+  const indexedDB = cacheDB();
   const { page, tts } = cachePage({ indexedDB, crypto: webcrypto });
-  const original = await tts.audioCacheKey('a');
-  keys.add(original);
+  await tts.setPreloadBlobByText('a', new Blob(['original']));
   page.BOOK_DIR = 'copy';
-  keys.add(await tts.audioCacheKey('a'));
+  await tts.setPreloadBlobByText('a', new Blob(['copy']));
   assert.equal(await tts.discardPreloadByText('a'), true);
-  assert.deepEqual([...keys], [original]);
+  tts.clearPreloadCache();
+  assert.equal(await tts.getPreloadBlobByText('a'), null);
+  page.BOOK_DIR = 'library';
+  assert.equal(await (await tts.getPreloadBlobByText('a')).text(), 'original');
+  assert.equal((await tts.getPreloadStats()).count, 1);
+});
+
+test('v1 entries are migrated once without rewriting audio and remain manageable by directory', async () => {
+  const key = await cachePage().tts.audioCacheKey('hi');
+  const indexedDB = cacheDB([
+    { key, book: 'book', directory: 'library', engine: 'edge', blob: new Blob(['voice']), updatedAt: 42 },
+    { key: 'old', book: 'book', engine: 'edge', blob: new Blob(['past']) },
+  ]);
+  const { tts } = cachePage({ indexedDB });
+  assert.deepEqual({ ...await tts.getPreloadStats() }, { count: 2, totalBytes: 9, totalMB: 0 });
+  assert.equal(indexedDB.io.blobReads, 2);
+  assert.equal(indexedDB.io.blobWrites, 0);
+  assert.equal((await tts.getPreloadStats({ book: 'book' })).count, 1);
+  assert.equal((await tts.listPreloadEntries({ engine: 'edge' }))[0].key, key);
+  const other = cachePage({ indexedDB }).tts;
+  assert.equal((await other.getPreloadStats()).totalBytes, 9);
+  assert.equal(indexedDB.io.blobReads, 2);
+  assert.equal(await (await other.getPreloadBlobByText('hi')).text(), 'voice');
+  assert.equal(indexedDB.io.blobReads, 3);
+  assert.equal(indexedDB.io.blobWrites, 0);
+  assert.ok(indexedDB.stores.entries.get(key).updatedAt > 42);
+  assert.equal(await tts.clearIDBPreload({ book: 'book' }), true);
+  assert.equal((await other.getPreloadStats()).totalBytes, 4);
+  assert.deepEqual([...indexedDB.stores.blobs.keys()], ['old']);
+  assert.equal(indexedDB.io.blobReads, 3);
+});
+
+test('a blocked upgrade falls back to memory, shares a single open and recovers once unblocked', async () => {
+  const indexedDB = cacheDB([]);
+  indexedDB.blocked = true;
+  const { tts } = cachePage({ indexedDB });
+  await assert.rejects(tts.getPreloadStats(), /旧版阅读页/);
+  await assert.rejects(tts.listPreloadEntries(), /旧版阅读页/);
+  await tts.setPreloadBlobByText('a', new Blob(['in memory']));
+  assert.equal(await (await tts.getPreloadBlobByText('a')).text(), 'in memory');
+  for (let i = 0; i < 10; i++) assert.equal(await tts.getPreloadBlobByText('missing'), null);
+  assert.equal(indexedDB.opens, 1);
+  indexedDB.resume();
+  await new Promise(setImmediate);
+  await tts.setPreloadBlobByText('b', new Blob(['persisted']));
+  tts.clearPreloadCache();
+  assert.equal((await tts.getPreloadStats()).count, 1);
+  assert.equal(await (await tts.getPreloadBlobByText('b')).text(), 'persisted');
+  assert.equal(indexedDB.opens, 1);
+});
+
+test('a blocked upgrade that eventually fails allows a fresh open', async () => {
+  const indexedDB = cacheDB();
+  indexedDB.blocked = true;
+  const { tts } = cachePage({ indexedDB });
+  await assert.rejects(tts.getPreloadStats());
+  indexedDB.blocked = false;
+  indexedDB.fail();
+  assert.equal((await tts.getPreloadStats()).count, 0);
+  assert.equal(indexedDB.opens, 2);
+});
+
+test('normal writes and aggregate statistics do not scan audio or metadata', async () => {
+  const indexedDB = cacheDB();
+  const { tts } = cachePage({ indexedDB });
+  for (let i = 0; i < 300; i++) await tts.setPreloadBlobByText('p' + i, new Blob(['ab']));
+  await tts.setPreloadBlobByText('p0', new Blob(['updated']));
+  assert.equal((await tts.getPreloadStats()).totalBytes, 605);
+  assert.deepEqual(indexedDB.io, { blobReads: 0, blobWrites: 301, scans: 0, visits: 0 });
+  await tts.setPreloadBlobByText('next', new Blob(['x']));
+  assert.equal((await tts.getPreloadStats()).count, 300);
+  assert.equal(indexedDB.io.visits, 1);
+  const rows = await tts.listPreloadEntries();
+  assert.equal(rows.length, 300);
+  assert.equal('blob' in rows[0], false);
+  assert.equal(indexedDB.io.blobReads, 0);
+  assert.equal(indexedDB.io.scans, 1);
+});
+
+test('byte limit evicts only enough oldest metadata entries, oversize audio leaves smaller clips intact', async () => {
+  let time = 0;
+  const indexedDB = cacheDB();
+  const { tts } = cachePage({ indexedDB, Date: { now: () => ++time } });
+  tts.setPreloadLimits({ maxItems: 10, maxTotalMB: 1 });
+  for (const text of ['a', 'b', 'c']) await tts.setPreloadBlobByText(text, new Blob([new Uint8Array(300000)]));
+  tts.clearPreloadCache();
+  assert.equal((await tts.getPreloadBlobByText('a')).size, 300000);
+  await tts.setPreloadBlobByText('d', new Blob([new Uint8Array(600000)]));
+  await tts.setPreloadBlobByText('huge', new Blob([new Uint8Array(2000000)]));
+  assert.equal(indexedDB.io.visits, 2);
+  assert.equal((await tts.getPreloadStats()).totalBytes, 900000);
+  assert.equal(await tts.getPreloadBlobByText('b'), null);
+  assert.equal(await tts.getPreloadBlobByText('c'), null);
+  assert.equal(await tts.getPreloadBlobByText('huge'), null);
+  assert.equal((await tts.getPreloadBlobByText('a')).size, 300000);
+  tts.setPreloadLimits({ maxItems: 0 });
+  assert.equal(await tts.enforceLimits(), true);
+  await tts.setPreloadBlobByText('e', new Blob(['disabled']));
+  assert.equal((await tts.getPreloadStats()).count, 0);
+  assert.equal(indexedDB.stores.blobs.size, 0);
+  assert.equal(await tts.getPreloadBlobByText('d'), null);
+});
+
+test('concurrent changes and failed transactions keep usage consistent with persisted clips', async () => {
+  const indexedDB = cacheDB();
+  const { tts } = cachePage({ indexedDB });
+  const other = cachePage({ indexedDB }).tts;
+  await Promise.all([tts.getPreloadStats(), other.getPreloadStats()]);
+  await Promise.all([
+    tts.setPreloadBlobByText('a', new Blob(['abc'])),
+    other.setPreloadBlobByText('b', new Blob(['de'])),
+  ]);
+  assert.equal((await tts.getPreloadStats()).totalBytes, 5);
+  indexedDB.abortNext = true;
+  await tts.setPreloadBlobByText('a', new Blob(['replacement']));
+  assert.equal(await (await tts.getPreloadBlobByText('a')).text(), 'replacement');
+  assert.equal(await (await other.getPreloadBlobByText('a')).text(), 'abc');
+  assert.equal((await other.getPreloadStats()).totalBytes, 5);
+  assert.equal(await other.clearIDBPreload(), true);
+  assert.equal((await tts.getPreloadStats()).count, 0);
+  assert.equal(indexedDB.stores.entries.size, 0);
+  assert.equal(indexedDB.stores.blobs.size, 0);
+});
+
+test('a zero limit clears preloads in bulk and stops the next chapter queue', async () => {
+  const indexedDB = cacheDB();
+  const { tts, workers } = cachePage({ indexedDB });
+  await tts.setPreloadBlobByText('a', new Blob(['hello']));
+  tts.startPreloadQueue(['a']);
+  tts.setPreloadLimits({ maxTotalMB: 0 });
+  assert.equal(await tts.enforceLimits(), true);
+  assert.equal(workers[0].closed, true);
+  tts.startPreloadQueue(['b']);
+  assert.equal(workers.length, 1);
+  assert.equal(indexedDB.io.visits, 0);
+  assert.equal(await tts.getPreloadBlobByText('a'), null);
+  assert.equal((await tts.getPreloadStats()).count, 0);
+  assert.equal(indexedDB.stores.blobs.size, 0);
 });
 
 test('a transient IndexedDB open error does not disable caching for the whole page', async () => {
@@ -177,6 +391,23 @@ test('clearing preloads ignores both late worker messages and in-flight key calc
   await late({ data: { type: 'preload_blob', id: 0, text: 'a', ttsParams: originalVoice, blob: new Blob(['late']) } });
   assert.equal(tts.getPreloadBlob(0), null);
   assert.equal(await tts.getPreloadBlobByText('a'), null);
+});
+
+test('scoped cleanup or a new queue during key calculation leaves no stale audio by paragraph id', async () => {
+  for (const replace of [true, false]) {
+    const indexedDB = cacheDB();
+    const { tts, workers } = cachePage({ indexedDB });
+    tts.startPreloadQueue(['a']);
+    const saving = workers[0].onmessage({ data: {
+      type: 'preload_blob', id: 0, text: 'a', ttsParams: originalVoice, blob: new Blob(['obsolete']),
+    } });
+    if (replace) tts.startPreloadQueue(['b']);
+    else await tts.clearIDBPreload({ book: 'book' });
+    await saving;
+    assert.equal(tts.getPreloadBlob(0), null);
+    assert.equal(await tts.getPreloadBlobByText('a'), null);
+    assert.equal((await tts.getPreloadStats()).count, 0);
+  }
 });
 
 test('filtered memory cleanup distinguishes both book directory and voice engine', async () => {

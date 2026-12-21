@@ -218,6 +218,37 @@ class LanTests(unittest.TestCase):
                 self.assertIn(url, page.text)
                 self.assertEqual(client.get(url).status_code, 200)
 
+    def test_listening_controls_are_shared_but_disk_policy_stays_on_desktop(self):
+        key = self.pair().select_one(".resume-link")["data-progress-key"]
+        for client, directory in [(self.desktop, str(self.shelf)), (self.phone, key)]:
+            page = client.get("/read/sample_data/0", params={"dir": directory})
+            html = BeautifulSoup(page.text, "html.parser")
+            for control in ("speech-prev", "speech-next", "sleep-btn", "sleep-menu", "tts-follow"):
+                self.assertIsNotNone(html.find(id=control))
+            for asset in ("js/listening.js", "css/listening.css"):
+                url = self.server.asset_url(asset)
+                self.assertIn(url, page.text)
+                self.assertEqual(client.get(url).status_code, 200)
+            self.assertEqual(bool(html.find(id="disk-cache")), client is self.desktop)
+            self.assertEqual("/js/disk-cache.js" in page.text, client is self.desktop)
+        self.assertEqual(self.phone.get("/api/tts/cache/stats").status_code, 404)
+        for action in ("preview", "apply"):
+            self.assertEqual(self.phone.post("/api/tts/cache/" + action, json={}).status_code, 404)
+
+    def test_large_library_respects_gzip_negotiation_on_both_services(self):
+        self.pair()
+        book = self.server.scan_all_books()[0]
+        books = [{**book, "id": f"sample_{i}_data", "progress_key": str(i)} for i in range(50)]
+        with patch.object(self.server, "scan_all_books", return_value=books):
+            for client in (self.desktop, self.phone):
+                for encoding in ("identity", "gzip;q=0", "br, gzip"):
+                    page = client.get("/", headers={"Accept-Encoding": encoding})
+                    self.assertEqual(page.status_code, 200)
+                    self.assertIn("no-store", page.headers["cache-control"])
+                    self.assertIn("accept-encoding", page.headers["vary"].lower())
+                    self.assertEqual(page.headers.get("content-encoding"), "gzip" if encoding == "br, gzip" else None)
+                    self.assertEqual(len(BeautifulSoup(page.text, "html.parser").select(".resume-link")), 50)
+
     def test_book_search_returns_same_order_and_offset_on_both_endpoints(self):
         path = self.shelf / "sample_data" / "book.json"
         data = json.loads(path.read_text(encoding="utf-8"))

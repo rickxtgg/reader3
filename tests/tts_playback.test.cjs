@@ -625,3 +625,142 @@ test('stop also cancels a partially received audio cache response', async () => 
   assert.equal(signal.aborted, true);
   assert.equal(await pending, null);
 });
+
+function withListening(until = 0) {
+  const page = reader();
+  let now = 1700000000000;
+  const events = {}, tiles = [];
+  const element = id => page.document.getElementById(id);
+  for (const id of ['sleep-btn', 'sleep-menu', 'sleep-custom', 'tts-follow']) {
+    const target = element(id);
+    target.classList.toggle = () => {};
+    target.addEventListener = () => {};
+    target.querySelector = () => element(id + '-field');
+    target.querySelectorAll = () => tiles;
+    target.hidePopover = () => {};
+    target.matches = () => false;
+  }
+  tiles.push({ dataset: { minutes: '15' }, setAttribute() {} });
+  page.addEventListener = page.document.addEventListener = (name, fn) => { events[name] = fn; };
+  page.IS_AUTOPLAY_JUMP = !!until;
+  page.CONTINUE_LISTENING = false;
+  page.history = { replaceState() {} };
+  page.urlParams = new URLSearchParams({ sleep_until: now + until });
+  page.Date = { now: () => now };
+  page.bookReadUrl = (i, params) => '/read/book/' + i + '?' + new URLSearchParams(params);
+  page.Reader = { tts: {
+    paragraphs: page.ttsParagraphs,
+    currentIndex: () => page.evaluate('ttsCurrentIndex'),
+    isPlaying: () => page.evaluate('ttsIsPlaying'),
+  }};
+  const status = [];
+  page.updateTTSStatus = msg => status.push(msg);
+  page.startFetchWorker = page.startPlaybackWorker = () => null;
+  page.evaluate(readFileSync(path.join(__dirname, '../static/js/listening.js'), 'utf8'));
+  return { page, element, events, status, tiles, advance(ms) { now += ms; } };
+}
+
+test('disabling follow keeps highlights and allows explicit navigation without automatic scrolling', () => {
+  const { page, element } = withListening();
+  const highlights = [], scrolls = [];
+  page.ttsParagraphs[1].node = {
+    classList: { add: name => highlights.push(name) },
+    scrollIntoView: options => scrolls.push(options.behavior),
+  };
+  element('tts-follow').checked = false;
+  page.UI.highlight(1);
+  assert.deepEqual(highlights, ['tts-highlight']);
+  assert.deepEqual(scrolls, []);
+  page.UI.highlight(1, 'locate');
+  element('tts-follow').checked = true;
+  page.UI.highlight(1);
+  assert.deepEqual(scrolls, ['auto', 'smooth']);
+});
+
+test('sleep timer uses the wall clock while paused, cancels autoplay and respects manual stop', async () => {
+  const { page, tiles, advance, events, status, element } = withListening();
+  await page.ttsPlay(true, 1);
+  tiles[0].onclick();
+  assert.equal(element('sleep-compact').textContent, '15:00');
+  await page.ttsPause();
+  advance(16 * 60000);
+  events.visibilitychange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(status.at(-1), /定时/);
+  assert.equal(page.evaluate('ttsIsPlaying'), false);
+  assert.equal(element('sleep-compact').hidden, true);
+  assert.equal(page.location.href, undefined);
+  tiles[0].onclick();
+  await page.ttsStop();
+  assert.equal(page.Listening.deadline(), 0);
+});
+
+test('sleep at chapter end cancels future prefetch and suppresses navigation exactly once', async () => {
+  const { page, element, status } = withListening();
+  await page.ttsPlay(true, 2);
+  page.evaluate('nextChapterPreloadStarted = true; ttsFetchQueue = []');
+  element('sleep-chapter').onclick();
+  let preloads = 0;
+  page.preloadNextChapter = () => { preloads++; };
+  page.checkStartNextChapterPreload();
+  assert.equal(preloads, 0);
+  await page.ttsStop(true);
+  page.runTimers();
+  assert.equal(page.location.href, undefined);
+  assert.match(status.at(-1), /本章朗读完成/);
+  assert.equal(page.Listening.chapterOnly(), false);
+  await page.ttsStop(true);
+  page.runTimers();
+  assert.equal(page.location.href, '/read/book/1?autoplay=1');
+});
+
+test('custom timer carries the actual deadline across autoplay and rejects expired chapter arrivals', async () => {
+  const { page, element, advance } = withListening();
+  const submit = n => {
+    element('sleep-custom-field').valueAsNumber = n;
+    element('sleep-custom').onsubmit({preventDefault() {}});
+  };
+  for (const n of [0, -2, 0.5, NaN, 241]) submit(n);
+  assert.equal(page.Listening.deadline(), 0);
+  submit(2);
+  const until = page.Listening.deadline();
+  assert.equal(until, 1700000120000);
+  advance(70000);
+  await page.ttsStop(true);
+  page.runTimers();
+  assert.equal(page.location.href, '/read/book/1?autoplay=1&sleep_until=' + until);
+  const next = withListening(-1000);
+  next.page.ttsPlay = () => assert.fail('late chapter must not play');
+  await next.page.checkAutoPlay();
+  assert.match(next.status.at(-1), /定时/);
+  assert.equal(next.page.Listening.expired(), false);
+  const live = withListening(5000);
+  assert.equal(live.element('sleep-compact').textContent, '0:05');
+  live.element('sleep-cancel').onclick();
+  assert.equal(live.page.Listening.deadline(), 0);
+});
+
+test('skip controls stay in bounds, start at the audible index, and never play while seeking in pause', async () => {
+  const { page, element } = withListening();
+  assert.equal(element('speech-next').disabled, true);
+  await page.ttsPlay(true, 0);
+  page.evaluate('ttsNextPlayIndex = 3');
+  page.Listening.syncControls();
+  assert.equal(element('speech-prev').disabled, true);
+  assert.equal(element('speech-next').disabled, false);
+  await element('speech-next').onclick();
+  assert.equal(page.evaluate('ttsCurrentIndex'), 1);
+  await page.ttsPause();
+  element('speech-next').onclick();
+  page.Listening.syncControls();
+  assert.equal(element('speech-next').disabled, true);
+  assert.equal(element('spoken-position').textContent, '3 / 3 段');
+  element('speech-next').onclick();
+  assert.equal(page.evaluate('ttsIsPaused'), true);
+  assert.equal(page.evaluate('ttsCurrentIndex'), 2);
+  await page.ttsPlay();
+  assert.equal(page.evaluate('ttsIsPaused'), false);
+  assert.deepEqual([...page.evaluate('ttsFetchQueue')], [2]);
+  await page.ttsStop();
+  assert.equal(element('speech-next').disabled, true);
+});

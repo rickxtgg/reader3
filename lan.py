@@ -188,7 +188,7 @@ def create_app(interface):
         if request.state.admin or request.state.session not in pairing.sessions:
             return pair_page(request)
         books = catalog.refresh()
-        return server.templates.TemplateResponse(request, "library.html", {
+        return await server.render_library(request, {
             "lan": True, "books": books, "library_revision": catalog.revision, "directories_config": [],
         })
 

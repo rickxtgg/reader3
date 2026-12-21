@@ -1,9 +1,11 @@
 (() => {
   let fetchWorker = null;
   let preloadWorker = null;
+  let preloadBatch = 0;
   const pending = new Map(); // index -> {resolve, reject}
   const preloadCache = new Map(); // id -> Blob
   const preloadCacheByTextKey = new Map();
+  let memoryBytes = 0;
   let idbPromise = null;
   let preloadRevision = 0;
 
@@ -26,25 +28,59 @@
     return 'audio-v2:' + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
   }
 
+  function metadata({ key, book, directory, engine, blob, updatedAt }) {
+    return { key, book, directory, engine, size: blob?.size || 0, updatedAt: updatedAt || 0 };
+  }
+
   function openIDB() {
     if (idbPromise) return idbPromise;
+    let blocked = false;
     idbPromise = new Promise((resolve, reject) => {
       try {
-        const req = indexedDB.open('ttsPreload', 1);
+        const req = indexedDB.open('ttsPreload', 2);
+        // 旧标签页可能长时间占用数据库。先让朗读回退到内存，共用这一次升级请求。
+        req.onblocked = () => {
+          blocked = true;
+          reject(new Error('请关闭旧版阅读页以完成本地缓存升级'));
+        };
         req.onupgradeneeded = () => {
           const db = req.result;
-          if (!db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs', { keyPath: 'key' });
+          const existing = db.objectStoreNames.contains('blobs');
+          const entries = db.createObjectStore('entries', { keyPath: 'key' });
+          entries.createIndex('updatedAt', 'updatedAt');
+          const usage = db.createObjectStore('usage');
+          const total = { count: 0, totalBytes: 0 };
+          if (!existing) {
+            db.createObjectStore('blobs', { keyPath: 'key' });
+            usage.put(total, 'all');
+            return;
+          }
+          // 升级时只遍历一次旧记录，旧音频不复制、不改写。升级失败会整体回滚。
+          const request = req.transaction.objectStore('blobs').openCursor();
+          request.onsuccess = () => {
+            const cursor = request.result;
+            if (!cursor) { usage.put(total, 'all'); return; }
+            const row = metadata(cursor.value);
+            entries.put(row);
+            total.count++;
+            total.totalBytes += row.size;
+            cursor.continue();
+          };
         };
         req.onsuccess = () => {
           const db = req.result;
           db.onclose = () => { idbPromise = null; };
           db.onversionchange = () => { db.close(); idbPromise = null; };
-          resolve(db);
+          if (blocked) idbPromise = Promise.resolve(db);
+          else resolve(db);
         };
-        req.onerror = () => reject(req.error);
+        req.onerror = () => {
+          if (blocked) idbPromise = null;
+          reject(req.error);
+        };
       } catch (e) { reject(e); }
     }).catch(error => {
-      idbPromise = null;
+      if (!blocked) idbPromise = null;
       throw error;
     });
     return idbPromise;
@@ -57,41 +93,57 @@
     return row.book === filter.book && row.directory === (window.BOOK_DIR || '');
   }
 
+  async function transaction(mode, operation, revision) {
+    const db = await openIDB();
+    if (revision !== undefined && revision !== preloadRevision) throw new Error('预加载已取消');
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(['blobs', 'entries', 'usage'], mode);
+      let request;
+      tx.oncomplete = () => resolve(request?.result);
+      tx.onabort = () => reject(tx.error || new Error('读取本地缓存失败'));
+      try {
+        request = operation(tx.objectStore('blobs'), tx.objectStore('entries'), tx.objectStore('usage'));
+      } catch (error) {
+        tx.abort();
+        reject(error);
+      }
+    });
+  }
+
+  // 容量统计与写入、淘汰在同一事务中更新。并发标签页也只会读到上次已提交的总量。
   async function writeStore(operation, revision) {
     try {
-      const db = await openIDB();
-      if (revision !== undefined && revision !== preloadRevision) return false;
-      return await new Promise(resolve => {
-        const tx = db.transaction('blobs', 'readwrite');
-        tx.oncomplete = () => resolve(true);
-        tx.onabort = () => resolve(false);
-        operation(tx.objectStore('blobs'));
-      });
+      await transaction('readwrite', (blobs, entries, usage) => {
+        const req = usage.get('all');
+        req.onsuccess = () => {
+          const total = req.result;
+          function remove(row) {
+            blobs.delete(row.key);
+            entries.delete(row.key);
+            total.count--;
+            total.totalBytes -= row.size;
+          }
+          operation({ blobs, entries, total, remove, finish: () => usage.put(total, 'all') });
+        };
+      }, revision);
+      return true;
     } catch { return false; }
   }
 
   async function idbGet(key) {
-    // 在同一事务中读取并更新时间，避免清理后又把旧记录写回。
-    let blob = null;
-    await writeStore(store => {
-      const req = store.get(key);
+    // 命中时只更新元数据，避免为刷新访问时间重写整个 Blob。
+    const row = await transaction('readwrite', (blobs, entries) => {
+      const req = entries.get(key);
       req.onsuccess = () => {
-        if (!req.result) return;
-        blob = req.result.blob;
-        store.put({ ...req.result, updatedAt: Date.now() });
+        if (req.result) entries.put({ ...req.result, updatedAt: Date.now() });
       };
+      return blobs.get(key);
     });
-    return blob;
+    return row?.blob || null;
   }
 
-  async function idbGetAll(filter = null) {
-    const db = await openIDB();
-    const rows = await new Promise((resolve, reject) => {
-      const tx = db.transaction('blobs', 'readonly');
-      const req = tx.objectStore('blobs').getAll();
-      tx.oncomplete = () => resolve(req.result);
-      tx.onabort = () => reject(tx.error || new Error('读取本地缓存失败'));
-    });
+  async function listMetadata(filter) {
+    const rows = await transaction('readonly', (_, entries) => entries.getAll());
     return rows.filter(row => matchesFilter(row, filter));
   }
 
@@ -99,6 +151,7 @@
     const row = preloadCacheByTextKey.get(key);
     if (!row) return;
     preloadCacheByTextKey.delete(key);
+    memoryBytes -= row.blob.size;
     for (const [id, blob] of preloadCache) {
       if (blob === row.blob) preloadCache.delete(id);
     }
@@ -107,7 +160,14 @@
   async function deletePreloadEntry(key) {
     // 即使 IndexedDB 不可用，也不能让下一次重试再次命中已损坏的音频。
     removeFromMemory(key);
-    return writeStore(store => store.delete(key));
+    return writeStore(({ entries, remove, finish }) => {
+      const req = entries.get(key);
+      req.onsuccess = () => {
+        if (!req.result) return;
+        remove(req.result);
+        finish();
+      };
+    });
   }
 
   async function discardPreloadByText(text, params = currentParams()) {
@@ -120,27 +180,32 @@
     stopPreloadQueue();
     if (!filter?.book && !filter?.engine) {
       clearPreloadCache();
-      return writeStore(store => store.clear());
+      return writeStore(({ blobs, entries, total, finish }) => {
+        blobs.clear();
+        entries.clear();
+        total.count = total.totalBytes = 0;
+        finish();
+      });
     }
     preloadRevision++;
     for (const [key, row] of preloadCacheByTextKey) {
       if (matchesFilter(row, filter)) removeFromMemory(key);
     }
-    return writeStore(store => {
-      const request = store.openCursor();
+    return writeStore(({ entries, remove, finish }) => {
+      const request = entries.openCursor();
       request.onsuccess = () => {
         const cursor = request.result;
-        if (!cursor) return;
-        if (matchesFilter(cursor.value, filter)) cursor.delete();
+        if (!cursor) { finish(); return; }
+        if (matchesFilter(cursor.value, filter)) remove(cursor.value);
         cursor.continue();
       };
     });
   }
 
   async function listPreloadEntries(filter = null) {
-    const rows = await idbGetAll(filter);
+    const rows = await listMetadata(filter);
     return rows.sort((a, b) => b.updatedAt - a.updatedAt)
-      .map(({ key, book, engine, blob, updatedAt }) => ({ key, book, engine, size: blob?.size || 0, updatedAt }));
+      .map(({ key, book, engine, size, updatedAt }) => ({ key, book, engine, size, updatedAt }));
   }
 
   function ensureFetchWorker() {
@@ -195,13 +260,11 @@
       if (worker !== preloadWorker) return;
       const msg = e.data || {};
       if (msg.type === 'preload_blob') {
-        try { preloadCache.set(msg.id, msg.blob); } catch {}
-        try {
-          if (msg.text && typeof msg.ttsParams === 'string') {
-            await setPreloadBlobByText(msg.text, msg.blob, msg.ttsParams);
-          }
-        } catch {}
-        if (worker === preloadWorker && typeof window.onTTSPreloadBlob === 'function') window.onTTSPreloadBlob(msg.id, msg.blob);
+        const batch = preloadBatch;
+        if (msg.text && typeof msg.ttsParams === 'string') {
+          await setPreloadBlobByText(msg.text, msg.blob, msg.ttsParams, { batch, id: msg.id });
+        } else setPreloadBlob(msg.id, msg.blob);
+        if (batch === preloadBatch && typeof window.onTTSPreloadBlob === 'function') window.onTTSPreloadBlob(msg.id, msg.blob);
         return;
       }
     };
@@ -236,14 +299,17 @@
   }
 
   function startPreloadQueue(texts) {
+    if (cacheDisabled()) return;
     const worker = ensurePreloadWorker();
     const params = currentParams();
     const tasks = (texts || []).map((t, i) => ({ id: i, text: t }));
+    preloadBatch++;
     preloadCache.clear();
     try { worker.postMessage({ type: 'start', tasks, ttsParams: params }); } catch {}
   }
 
   function stopPreloadQueue() {
+    preloadBatch++;
     if (preloadWorker) {
       try { preloadWorker.postMessage({ type: 'stop' }); } catch {}
       preloadWorker.terminate?.();
@@ -251,31 +317,39 @@
     }
   }
 
-  function setPreloadBlob(id, blob) { try { preloadCache.set(id, blob); } catch {} }
+  function setPreloadBlob(id, blob) {
+    if (canStore(blob)) preloadCache.set(id, blob);
+  }
   function getPreloadBlob(id) { try { return preloadCache.get(id) || null; } catch { return null; } }
   function clearPreloadCache() {
     preloadRevision++;
     preloadCache.clear();
     preloadCacheByTextKey.clear();
+    memoryBytes = 0;
   }
 
-  async function setPreloadBlobByText(text, blob, params = currentParams()) {
+  async function setPreloadBlobByText(text, blob, params = currentParams(), task) {
     try {
+      if (!canStore(blob)) return;
       const revision = preloadRevision;
       const book = window.BOOK_ID || '';
       const directory = window.BOOK_DIR || '';
       const engine = new URLSearchParams(params).get('engine') || 'edge';
       const key = await audioCacheKey(text, params);
-      if (revision !== preloadRevision) return;
+      // 计算键期间可能已按书清理或切换到新队列。两种内存索引一起更新，避免留下孤立音频。
+      if (revision !== preloadRevision || (task && task.batch !== preloadBatch) || !canStore(blob)) return;
       const record = { key, blob, updatedAt: Date.now(), book, directory, engine };
       removeFromMemory(key);
       preloadCacheByTextKey.set(key, record);
+      if (task) preloadCache.set(task.id, blob);
+      memoryBytes += blob.size;
       trimMemory();
-      if (await writeStore(store => store.put(record), revision)) await trimStore();
+      await trimStore(record, revision);
     } catch {}
   }
 
   async function getPreloadBlobByText(text, params = currentParams()) {
+    if (cacheDisabled()) return null;
     try {
       const revision = preloadRevision;
       const key = await audioCacheKey(text, params);
@@ -309,33 +383,54 @@
 
   function getPreloadLimits() { return { ...preloadLimits }; }
 
-  function excessEntries(rows) {
-    const { maxItems, maxTotalMB } = preloadLimits;
-    const maxBytes = maxTotalMB * 1024 * 1024;
-    let bytes = rows.reduce((sum, row) => sum + (row.blob?.size || 0), 0);
-    if (rows.length <= maxItems && bytes <= maxBytes) return [];
-    rows.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
-    let removed = 0;
-    while (rows.length - removed > maxItems || bytes > maxBytes) {
-      bytes -= rows[removed++].blob?.size || 0;
-    }
-    return rows.slice(0, removed);
+  function cacheDisabled() {
+    return !preloadLimits.maxItems || !preloadLimits.maxTotalMB;
+  }
+
+  function overLimit(count, bytes) {
+    return count > preloadLimits.maxItems || bytes > preloadLimits.maxTotalMB * 1024 * 1024;
+  }
+
+  function canStore(blob) {
+    // 单条音频已超限时直接跳过，不挤掉其余仍可用的记录。
+    return blob?.size > 0 && !overLimit(1, blob.size);
   }
 
   function trimMemory() {
-    for (const row of excessEntries([...preloadCacheByTextKey.values()])) removeFromMemory(row.key);
+    // 写入同一键时先删再插，Map 的首键就是最早写入的记录。
+    while (overLimit(preloadCacheByTextKey.size, memoryBytes)) {
+      removeFromMemory(preloadCacheByTextKey.keys().next().value);
+    }
   }
 
-  async function trimStore() {
-    // 读列表和淘汰在一个事务中完成，避免并发写入后按旧快照删除新记录。
-    let removed = [];
-    const ok = await writeStore(store => {
-      const req = store.getAll();
+  async function trimStore(record, revision) {
+    const removed = [];
+    const ok = await writeStore(({ blobs, entries, total, remove, finish }) => {
+      function trim() {
+        if (!overLimit(total.count, total.totalBytes)) { finish(); return; }
+        // 只在超限时访问索引，从最久未使用的记录开始，达到上限即停止。
+        const request = entries.index('updatedAt').openCursor();
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) { finish(); return; }
+          const row = cursor.value;
+          remove(row);
+          removed.push(row);
+          if (overLimit(total.count, total.totalBytes)) cursor.continue();
+          else finish();
+        };
+      }
+      if (!record || !canStore(record.blob)) { trim(); return; }
+      const req = entries.get(record.key);
       req.onsuccess = () => {
-        removed = excessEntries(req.result);
-        for (const row of removed) store.delete(row.key);
+        const row = metadata(record);
+        if (!req.result) total.count++;
+        total.totalBytes += row.size - (req.result?.size || 0);
+        blobs.put({ key: row.key, blob: record.blob });
+        entries.put(row);
+        trim();
       };
-    });
+    }, revision);
     if (ok) {
       for (const row of removed) {
         if (preloadCacheByTextKey.get(row.key)?.updatedAt <= row.updatedAt) removeFromMemory(row.key);
@@ -345,14 +440,21 @@
   }
 
   async function enforceLimits() {
+    if (cacheDisabled()) return clearIDBPreload();
     trimMemory();
     return trimStore();
   }
 
   async function getPreloadStats(filter = null) {
-    const all = await idbGetAll(filter);
-    const totalBytes = all.reduce((sum, row) => sum + (row.blob?.size || 0), 0);
-    return { count: all.length, totalBytes, totalMB: +(totalBytes / 1024 / 1024).toFixed(2) };
+    let count, totalBytes;
+    if (filter?.book || filter?.engine) {
+      const rows = await listMetadata(filter);
+      count = rows.length;
+      totalBytes = rows.reduce((sum, row) => sum + row.size, 0);
+    } else {
+      ({ count, totalBytes } = await transaction('readonly', (_, __, usage) => usage.get('all')));
+    }
+    return { count, totalBytes, totalMB: +(totalBytes / 1024 / 1024).toFixed(2) };
   }
 
   window.TTS = {

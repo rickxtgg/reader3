@@ -315,11 +315,24 @@ window.ReadingPosition = (() => {
     return storageKey;
   }
 
-  function refreshShelf() {
-    const links = document.querySelectorAll('a[data-progress-key]');
-    const counts = new Map();
-    for (const { dataset } of links) {
-      counts.set(dataset.bookId, (counts.get(dataset.bookId) || 0) + 1);
+  let shelfGrid, counts, byStorageKey;
+  function refreshShelf(changedKey) {
+    const grid = document.getElementById('book-cards');
+    let links;
+    if (changedKey && byStorageKey && shelfGrid === grid) {
+      links = byStorageKey.get(changedKey) || [];
+    } else {
+      links = document.querySelectorAll('a[data-progress-key]');
+      shelfGrid = grid;
+      counts = new Map();
+      byStorageKey = new Map();
+      for (const link of links) {
+        const { bookId, progressKey } = link.dataset;
+        counts.set(bookId, (counts.get(bookId) || 0) + 1);
+        const id = key(progressKey);
+        if (!byStorageKey.has(id)) byStorageKey.set(id, []);
+        byStorageKey.get(id).push(link);
+      }
     }
     for (const link of links) {
       const { bookId, progressKey, chapters } = link.dataset;
@@ -330,6 +343,7 @@ window.ReadingPosition = (() => {
         saved = read('reader3_' + bookId);
         if (saved && saved.chapter < Number(chapters)) write(storageKey, saved);
       }
+      if (!saved && link.hidden && !Number(link.dataset.lastRead)) continue;
       const url = new URL(link.href);
       url.searchParams.delete('resume_chapter');
       url.searchParams.delete('resume_href');
@@ -339,7 +353,7 @@ window.ReadingPosition = (() => {
         url.searchParams.set('resume_chapter', saved.chapter);
         if (saved.href) url.searchParams.set('resume_href', saved.href);
       }
-      link.href = url.href;
+      if (link.href !== url.href) link.href = url.href;
     }
   }
   return { watch, refreshShelf, prepareNavigation, ignoreScroll, deviceId };

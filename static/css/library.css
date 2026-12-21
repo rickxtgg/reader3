@@ -169,6 +169,8 @@ input[type=checkbox] { flex: none; cursor: pointer; width: 16px; height: 16px; m
 .book-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
 .book-card {
     display: flex;
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 160px;
     position: relative;
     gap: 20px;
     min-width: 0;
@@ -268,6 +270,7 @@ input[type=checkbox] { flex: none; cursor: pointer; width: 16px; height: 16px; m
 
 .list-view .book-grid { grid-template-columns: minmax(0, 1fr); gap: 0; border-top: 1px solid var(--line); }
 .list-view .book-card {
+    contain-intrinsic-block-size: auto 92px;
     border: none;
     border-bottom: 1px solid var(--line);
     border-radius: 0;
@@ -373,6 +376,7 @@ small { display: block; color: var(--muted); font-size: 12px; }
     .book-card .cover { width: 90px; }
 }
 @media (max-width: 975px) {
+    body:not(.list-view) .book-card { contain-intrinsic-block-size: auto 332px; }
     body:not(.list-view) .book-card { flex-direction: column; }
     body:not(.list-view) .book-copy { width: 100%; }
     body:not(.list-view) .book-card .cover { width: min(128px, 80%); margin-block: 4px; }
@@ -381,6 +385,7 @@ small { display: block; color: var(--muted); font-size: 12px; }
     #recent h2 { font-size: 20px; }
 }
 @media (max-width: 730px) {
+    .list-view .book-card { contain-intrinsic-block-size: auto 125px; }
     .topbar .wrap { flex-wrap: wrap; padding: 12px 0; gap: 6px; }
     .search { order: 1; width: 100%; margin: 5px 0 0; }
     .brand { font-size: 21px; gap: 6px; }

@@ -14,6 +14,7 @@ import subprocess
 import concurrent.futures
 from concurrent.futures.process import BrokenProcessPool
 import filecmp
+import gzip
 import hashlib
 import time
 import base64
@@ -24,6 +25,7 @@ import math
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from collections import OrderedDict
+from dataclasses import dataclass
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from shutil import which
 from stat import S_ISREG
@@ -38,6 +40,7 @@ from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
+import audio_cache_policy
 import reading_positions
 import reading_tools
 from book_index_utils import add_book_to_index as shared_add_book_to_index
@@ -440,7 +443,7 @@ def _read_progress_record(progress: object, book: Optional[Book] = None) -> Opti
     return {"chapter_index": chapter, "paragraph_index": paragraph}
 
 
-def _stored_progress(book_id: str, directory: Optional[str], key: str) -> Optional[dict]:
+def _stored_progress(book_id: str, directory: Optional[str], key: str, *, directories=None) -> Optional[dict]:
     store = CONFIG.get("reading_progress", {})
     if key in store:
         return store[key]
@@ -450,8 +453,10 @@ def _stored_progress(book_id: str, directory: Optional[str], key: str) -> Option
     legacy = store.get(safe_id, store.get(book_id))
     if directory and legacy:
         # 旧记录没有目录，书库有同名副本时无法判定归属。
+        if directories is None:
+            directories = get_book_directories()
         if any(_normp(base) != _normp(directory) and (Path(base) / safe_id / "book.json").is_file()
-               for base in get_book_directories()):
+               for base in directories):
             return None
     return legacy
 
@@ -1110,7 +1115,7 @@ def load_book_index(base_dir: str, folder_name: str) -> Optional[dict]:
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".tif", ".tiff", ".ico", ".avif"}
 
 
-def find_cover_image(base_dir: str, folder_name: str) -> Optional[str]:
+def find_cover_image(base_dir: str, folder_name: str, *, read_book=None) -> Optional[str]:
     root = Path(base_dir) / folder_name
     files = set()
     # 老书可能把封面放在书籍根目录；纯文字书不必为查找封面读入所有正文。
@@ -1125,8 +1130,11 @@ def find_cover_image(base_dir: str, folder_name: str) -> Optional[str]:
     if len(files) <= 1:
         return next(iter(files), None)
     try:
-        with (root / "book.json").open(encoding="utf-8") as f:
-            data = json.load(f)
+        if read_book:
+            data = read_book()
+        else:
+            with (root / "book.json").open(encoding="utf-8") as f:
+                data = json.load(f)
         for ch in data.get("spine", [])[:5]:
             content = ch.get("content") or ""
             if "<img" not in content and "<image" not in content:
@@ -1143,31 +1151,83 @@ def find_cover_image(base_dir: str, folder_name: str) -> Optional[str]:
     names = sorted(files, key=str.casefold)
     return next((name for name in names if re.search(r"cover|封面|front", name, re.I)), names[0])
 
-def _build_book_info(book_id: str, base_dir: str, index: dict, entry: Optional[dict] = None) -> dict:
+
+@dataclass(slots=True)
+class _ShelfMetadata:
+    # 每本书只保留书卡需要的索引字段、封面名和最近收听章节的摘要。
+    index_version: tuple
+    index: dict
+    revision: str
+    cover_version: Optional[tuple] = None
+    cover: Optional[str] = None
+    listening_version: Optional[tuple] = None
+    chapters: int = 0
+    chapter: Optional[int] = None
+    detail: Optional[dict] = None
+
+
+_SHELF_METADATA_LIMIT = 8192
+_shelf_metadata = {}
+
+
+def _build_book_info(book_id: str, base_dir: str, index: dict, entry: Optional[dict] = None,
+                     *, metadata=None, directories=None) -> dict:
     """根据索引数据构建书库列表所需的书籍信息字典"""
+    root = Path(base_dir) / book_id
+    if metadata is None:
+        metadata = _ShelfMetadata((), index, _file_revision(root / "book.json"))
+    revision = metadata.revision
+    # 老书可能同时需要解析封面和收听章节。只在本次构建期间持有全文。
+    data = None
+
+    def read_book():
+        nonlocal data
+        if data is None:
+            with (root / "book.json").open(encoding="utf-8") as f:
+                data = json.load(f)
+        return data
+
     cover = index.get("cover_image")
     if not (isinstance(cover, str) and cover and os.path.basename(cover) == cover
-            and (Path(base_dir) / book_id / "images" / cover).is_file()):
-        cover = find_cover_image(base_dir, book_id)
+            and (root / "images" / cover).is_file()):
+        # 增删或重命名任意封面都会更新相应目录的版本。
+        cover_version = revision, _file_revision(root), _file_revision(root / "images")
+        if cover_version != metadata.cover_version:
+            metadata.cover = find_cover_image(base_dir, book_id, read_book=read_book)
+            metadata.cover_version = cover_version
+        cover = metadata.cover
     progress_key = _progress_storage_key(book_id, base_dir, index, entry or {})
-    record = _stored_progress(book_id, base_dir, progress_key)
-    book = load_book_cached(book_id, base_dir, fallback=False) if record else None
-    prog = _read_progress_record(record, book) if book else None
-    chapters = len(book.spine) if book else index["chapters"]
-    pct = None
-    detail = None
+    record = _stored_progress(book_id, base_dir, progress_key, directories=directories)
+    prog = _read_progress_record(record)
+    chapters = index["chapters"]
     if prog:
-        ci = prog["chapter_index"]
-        pct = round((ci + 1) / chapters * 100)
-        detail = {
-            "chapter_title": chapter_title_from_toc(book, ci),
-            "read_words": sum(len(ch.text or "") for ch in book.spine[:ci]),
-            "total_words": sum(len(ch.text or "") for ch in book.spine),
-            "current_chapter_words": len(book.spine[ci].text or "")
-        }
+        # 段落变化无需重新读取书籍，换版或换章时仍按文件名校验位置。
+        version = revision, prog["chapter_index"], record.get("chapter_href")
+        if version != metadata.listening_version:
+            metadata.listening_version = None
+            try:
+                book = Book.from_dict(read_book())
+                ci = _resolve_progress_chapter(book, prog["chapter_index"], record.get("chapter_href"))
+                metadata.chapter = ci
+                metadata.chapters = len(book.spine)
+                metadata.detail = None if ci is None else {
+                    "chapter_title": chapter_title_from_toc(book, ci),
+                    "read_words": sum(len(ch.text) for ch in book.spine[:ci]),
+                    "total_words": sum(len(ch.text) for ch in book.spine),
+                    "current_chapter_words": len(book.spine[ci].text),
+                }
+                metadata.listening_version = version
+            except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:
+                print(f"加载书籍 {book_id} 时出错: {exc}")
+        if metadata.listening_version is not None:
+            chapters = metadata.chapters
+        if metadata.listening_version is not None and metadata.chapter is not None:
+            prog["chapter_index"] = metadata.chapter
+        else:
+            prog = None
     return {
         "id": book_id,
-        "revision": _file_revision(Path(base_dir) / book_id / "book.json"),
+        "revision": revision,
         "title": index['title'],
         "author": ", ".join(index.get('authors', [])),
         "chapters": chapters,
@@ -1176,52 +1236,77 @@ def _build_book_info(book_id: str, base_dir: str, index: dict, entry: Optional[d
         "legacy_progress": progress_key == _normp(base_dir) + "|" + book_id,
         "cover": cover or "",
         "progress": prog or {},
-        "progress_percent": pct,
-        "progress_detail": detail
+        "progress_percent": round((prog["chapter_index"] + 1) / chapters * 100) if prog else None,
+        "progress_detail": metadata.detail.copy() if prog else None,
     }
 
 
 def scan_all_books() -> List[dict]:
     """扫描所有目录中的书籍"""
+    global _shelf_metadata
     books = []
     seen_ids = set()
+    entries = _books_index_for_listing()
+    configured = _configured_book_directories()
+    # 旧进度可能没有目录。一次扫描只读一次全局索引，保留同名书歧义检查。
+    directories = {_normp(path): path for path in configured}
+    directories.update({_normp(entry["directory"]): entry["directory"] for entry in entries})
 
-    # 首先从书籍索引文件加载
-    for book_entry in _books_index_for_listing():
-        book_id = book_entry.get("id", "")
-        book_dir = book_entry.get("directory", ".")
-        seen_key = _book_seen_key(book_id, book_dir)
-
-        if book_id and seen_key not in seen_ids:
-            full_path = os.path.join(book_dir, book_id)
-            if os.path.isdir(full_path):
-                index = load_book_index(book_dir, book_id)
-                book_json = os.path.join(full_path, "book.json")
-                if index and os.path.isfile(book_json):
-                    seen_ids.add(seen_key)
-                    book_id = _disk_book_id(book_id, book_dir)
-                    books.append(_build_book_info(book_id, book_dir, index, book_entry))
-
-    # 然后扫描配置的目录。目录暂时不可用时只跳过，不改配置。
-    for base_dir in _configured_book_directories():
-        if not os.path.exists(base_dir) or not os.path.isdir(base_dir):
-            print(f"跳过不可用的书籍目录: {base_dir}")
-            continue
-
+    # 与索引去重的同时复用磁盘目录名，避免 Windows 逐本解析完整路径来校正大小写。
+    discovered = {}
+    for base_dir in configured:
         try:
+            base_key = _normp(base_dir)
             for item in os.listdir(base_dir):
-                seen_key = _book_seen_key(item, base_dir)
-                if os.path.normcase(item).endswith("_data") and seen_key not in seen_ids:
-                    full_path = os.path.join(base_dir, item)
-                    if os.path.isdir(full_path):
-                        index = load_book_index(base_dir, item)
-                        book_json = os.path.join(full_path, "book.json")
-                        if index and os.path.isfile(book_json):
-                            seen_ids.add(seen_key)
-                            books.append(_build_book_info(item, base_dir, index))
-        except Exception as e:
-            print(f"扫描目录 {base_dir} 时出错: {e}")
+                name = os.path.normcase(item)
+                if name.endswith("_data"):
+                    discovered[base_key, name] = item, base_dir
+        except OSError as exc:
+            print(f"扫描目录 {base_dir} 时出错: {exc}")
 
+    previous = _shelf_metadata if BOOK_CACHE_MAX else {}
+    updated = {}
+
+    def add(key, book_id, base_dir, entry=None):
+        if key in seen_ids:
+            return
+        folder = Path(base_dir) / book_id
+        try:
+            cached = previous.get(key)
+            book_path = folder / "book.json"
+            revision = _file_revision(book_path)
+            if revision == "missing":
+                return
+            if (not cached or cached.revision != revision) and not book_path.is_file():
+                return
+            path = folder / "index.json"
+            version = file_version(path)
+            if cached and cached.index_version == version:
+                metadata = copy.copy(cached)
+                metadata.revision = revision
+            else:
+                index = read_book_index(path)
+                fields = ("title", "authors", "chapters", "cover_image", "progress_id")
+                metadata = _ShelfMetadata(version, {k: index[k] for k in fields if k in index}, revision)
+        except (OSError, ValueError):
+            return
+        if entry:
+            book_id = discovered[key][0] if key in discovered else _disk_book_id(book_id, base_dir)
+        books.append(_build_book_info(book_id, base_dir, metadata.index, entry,
+                                      metadata=metadata, directories=directories.values()))
+        seen_ids.add(key)
+        if BOOK_CACHE_MAX and len(updated) < _SHELF_METADATA_LIMIT:
+            updated[key] = metadata
+
+    # 保持索引优先及各目录原有顺序。
+    for entry in entries:
+        key = _book_seen_key(entry["id"], entry["directory"])
+        add(key, entry["id"], entry["directory"], entry)
+    for key, (item, base_dir) in discovered.items():
+        add(key, item, base_dir)
+
+    # 整批替换，移出书架的条目不会残留，超大书架也不会逐项挤掉上次全部缓存。
+    _shelf_metadata = updated
     return books
 
 
@@ -1239,6 +1324,7 @@ async def favicon():
 
 
 # === 音频缓存 API（保存到工作目录） ===
+
 
 AUDIO_CACHE_DIR = Path("tts_cache")
 TTS_REF_UPLOAD_DIR = Path("tts_refs")
@@ -1290,16 +1376,8 @@ async def save_audio_cache(
         raise HTTPException(status_code=400, detail="音频格式不受支持或数据不完整")
     cache_path = get_audio_cache_path(cache_key)
     try:
-        AUDIO_CACHE_DIR.mkdir(exist_ok=True)
-        tmp = tempfile.NamedTemporaryFile(dir=AUDIO_CACHE_DIR, delete=False)
-        try:
-            with tmp:
-                tmp.write(audio_bytes)
-            # Windows 上创建硬链接与同名替换可能互相拒绝访问。仅锁住目录项变更。
-            with file_lock(AUDIO_CACHE_DIR / ".cache"):
-                os.replace(tmp.name, cache_path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+        if not await asyncio.to_thread(audio_cache_policy.save, cache_path, audio_bytes):
+            return {"success": True, "cached": False, "size": 0}
         return {"success": True, "path": str(cache_path), "size": len(audio_bytes)}
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"保存缓存失败: {e}")
@@ -1316,19 +1394,27 @@ class _CachedAudioResponse(FileResponse):
 @app.get("/api/tts/cache")
 async def get_audio_cache(cache_key: str = Query(..., description="缓存键")):
     """从本地缓存获取音频"""
+    return await asyncio.to_thread(_open_cached_audio, cache_key)
+
+
+def _open_cached_audio(cache_key: str):
     cache_path = get_audio_cache_path(cache_key)
     # FileResponse 将在路由返回后重新打开文件。固定本次读取的版本，保留分段读取，
     # 避免同键被覆盖或清理时文件头与内容错配。快照不参与清理和统计。
     snapshot = AUDIO_CACHE_DIR / f".read-{uuid.uuid4().hex}"
     headers = {"Cache-Control": "no-store"}
     try:
-        with file_lock(AUDIO_CACHE_DIR / ".cache"):
+        with audio_cache_policy.locked(AUDIO_CACHE_DIR):
+            if not audio_cache_policy.readable(cache_path):
+                return Response(status_code=204, headers=headers)
             snapshot.hardlink_to(cache_path)
     except FileNotFoundError:
         return Response(status_code=204, headers=headers)
     except OSError:
         # 只读目录和不支持硬链接的文件系统仍可整段读取。
         try:
+            if not audio_cache_policy.readable(cache_path):
+                return Response(status_code=204, headers=headers)
             data = cache_path.read_bytes()
         except FileNotFoundError:
             return Response(status_code=204, headers=headers)
@@ -1350,40 +1436,38 @@ async def get_audio_cache(cache_key: str = Query(..., description="缓存键")):
     return Response(status_code=204, headers=headers)
 
 
-def _audio_cache_files():
-    for path in AUDIO_CACHE_DIR.glob("*.wav"):
-        if re.fullmatch(r"[0-9a-f]{32}", path.stem) and path.is_file():
-            yield path
-
 @app.delete("/api/tts/cache")
 async def clear_audio_cache():
     """清空所有音频缓存"""
     try:
-        if AUDIO_CACHE_DIR.is_dir():
-            with file_lock(AUDIO_CACHE_DIR / ".cache"):
-                for path in _audio_cache_files():
-                    path.unlink(missing_ok=True)
+        await asyncio.to_thread(audio_cache_policy.clear, AUDIO_CACHE_DIR)
         return {"success": True, "message": "缓存已清空"}
-    except Exception as e:
+    except OSError as e:
         raise HTTPException(status_code=500, detail=f"清空缓存失败: {e}")
 
 @app.get("/api/tts/cache/stats")
 async def get_cache_stats():
     """统计缓存文件的实际磁盘占用，包括仍待清理的损坏文件。"""
-    count = total_size = 0
-    for path in _audio_cache_files():
-        try:
-            total_size += path.stat().st_size
-            count += 1
-        except FileNotFoundError:
-            continue
-    
-    return {
-        "count": count,
-        "total_size": total_size,
-        "total_size_mb": round(total_size / 1024 / 1024, 2),
-        "path": str(AUDIO_CACHE_DIR.absolute())
-    }
+    try:
+        return await asyncio.to_thread(audio_cache_policy.stats, AUDIO_CACHE_DIR)
+    except OSError as exc:
+        raise HTTPException(503, "无法读取音频缓存，请检查目录权限") from exc
+
+
+@app.post("/api/tts/cache/preview")
+def preview_audio_cache(data: audio_cache_policy.Preview):
+    try:
+        return audio_cache_policy.preview(AUDIO_CACHE_DIR, data)[0]
+    except OSError as exc:
+        raise HTTPException(503, "无法预览音频缓存，请检查目录权限") from exc
+
+
+@app.post("/api/tts/cache/apply")
+def apply_audio_cache(data: audio_cache_policy.Apply):
+    try:
+        return audio_cache_policy.apply(AUDIO_CACHE_DIR, data)
+    except OSError as exc:
+        raise HTTPException(503, "无法保存缓存容量设置，请检查目录权限") from exc
 
 
 @app.get("/.well-known/appspecific/com.chrome.devtools.json")
@@ -1393,13 +1477,32 @@ async def chrome_devtools_manifest():
 
 # === API 路由 ===
 
+async def render_library(request: Request, context: dict):
+    # 只处理书架 HTML，配对码和流式音频均不经过此处。
+    response = templates.TemplateResponse(request, "library.html", context,
+                                          headers={"Cache-Control": "no-store", "Vary": "Accept-Encoding"})
+    if len(response.body) >= 16 * 1024:
+        encodings = request.headers.get("accept-encoding", "").lower().split(",")
+        for encoding in encodings:
+            name, _, weight = encoding.strip().partition(";")
+            if name.strip() != "gzip":
+                continue
+            if not weight or re.fullmatch(r"\s*q\s*=\s*(?:1(?:\.0*)?|0?\.\d*[1-9]\d*)\s*", weight):
+                body = await asyncio.to_thread(gzip.compress, response.body, compresslevel=3, mtime=0)
+                response.body = body
+                response.headers["Content-Encoding"] = "gzip"
+                response.headers["Content-Length"] = str(len(body))
+            break
+    return response
+
+
 @app.get("/", response_class=HTMLResponse)
 async def library_view(request: Request):
     """列出所有已处理的书籍"""
     revision = _shelf_revision()
     books = scan_all_books()
     app.state.position_shelf = revision, books
-    return templates.TemplateResponse(request, "library.html", {
+    return await render_library(request, {
         "books": books,
         "library_revision": revision,
         # 目录标签仅显示配置中的目录

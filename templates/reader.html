@@ -18,6 +18,7 @@
     <link rel="stylesheet" href="{{ asset_url('css/turn.css') }}">
     <link rel="stylesheet" href="{{ asset_url('css/reader.css') }}">
     <link rel="stylesheet" href="{{ asset_url('css/tts-settings.css') }}">
+    <link rel="stylesheet" href="{{ asset_url('css/listening.css') }}">
     <link rel="stylesheet" href="{{ asset_url('css/dialogs.css') }}">
     {% if reading_tools %}<link rel="stylesheet" href="{{ asset_url('css/reading-tools.css') }}">{% endif %}
 </head>
@@ -45,6 +46,8 @@
             <g id="ui-tune"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></g>
             <path id="ui-back" d="M3 5v5h5M3 10a9 9 0 1 1 2 8M12 7v5l3 2"/>
             <path id="ui-wave" d="M2 10v4M7 6v12M12 3v18M17 7v10M22 10v4"/>
+            <path id="ui-skip" d="m5 5 10 7-10 7zM19 5v14"/>
+            <path id="ui-moon" d="M20.6 14.2A9 9 0 0 1 9.8 3.4a9 9 0 1 0 10.8 10.8Z"/>
         </defs>
     </svg>
     <div id="message-container" role="status"></div>
@@ -172,17 +175,42 @@
             <button id="tts-skip" onclick="skipFailedParagraph()">跳过此段</button>
         </div>
         <div class="strip">
+            <button class="square" id="speech-prev" aria-label="朗读上一段" title="朗读上一段" disabled>{{ icon('skip') }}</button>
             <button class="round" id="tts-play" onclick="ttsPlay()" aria-label="播放" title="播放">{{ icon('play') }}</button>
             <button class="round" id="tts-pause" onclick="ttsPause()" hidden aria-label="暂停" title="暂停">{{ icon('pause') }}</button>
+            <button class="square" id="speech-next" aria-label="朗读下一段" title="朗读下一段" disabled>{{ icon('skip') }}</button>
             <button class="square" onclick="ttsStop()" title="停止" aria-label="停止">{{ icon('stop') }}</button>
             <div class="now-reading">
-                <div class="engine-name">{{ icon('wave') }}<span id="engine-label"></span></div>
+                <div class="engine-name">{{ icon('wave') }}<span id="engine-label"></span><span id="spoken-position"></span><span id="sleep-compact" hidden></span></div>
                 <div id="tts-status" role="status">就绪</div>
             </div>
             <button id="tts-resume-btn" onclick="resumeFromLastProgress()" style="display:none" aria-label="从上次进度开始" title="从上次进度开始">{{ icon('back') }}<span>上次进度</span></button>
+            <button id="sleep-btn" popovertarget="sleep-menu" aria-label="睡眠定时" title="睡眠定时">{{ icon('moon') }}<span>定时</span></button>
             <button id="voice-btn" onclick="toggleTTSSettings()" aria-label="朗读设置" title="朗读设置" aria-haspopup="dialog">{{ icon('tune') }}<span>朗读设置</span></button>
             <span class="divider"></span>
             <button class="square collapse" onclick="toggleTTSPanel()" aria-label="收起朗读栏" title="收起朗读栏，保留播放">{{ icon('arrow') }}</button>
+        </div>
+    </section>
+
+    <section id="sleep-menu" popover aria-label="睡眠定时">
+        <header class="panel-header">睡眠定时
+            <button class="square" popovertarget="sleep-menu" popovertargetaction="hide" aria-label="关闭定时面板">{{ icon('close') }}</button>
+        </header>
+        <div class="sleep-body">
+            <p id="sleep-state">暂未设置定时</p>
+            <div class="sleep-options">
+                {% for minutes in (15, 30, 60) %}
+                <button data-minutes="{{ minutes }}">{{ minutes }} 分钟</button>
+                {% endfor %}
+            </div>
+            <form id="sleep-custom">
+                <input type="number" min="1" max="240" step="1" required inputmode="numeric" aria-label="自定义分钟数" placeholder="自定义 1–240">
+                <span>分钟</span>
+                <button type="submit">设定</button>
+            </form>
+            <button id="sleep-chapter">{{ icon('moon') }}读完本章后停止</button>
+            <button id="sleep-cancel" hidden>取消定时</button>
+            <small>按分钟定时从现在开始，暂停和自动翻章时继续计时。</small>
         </div>
     </section>
 
@@ -203,6 +231,7 @@
                 <div class="tts-common">
                     <div class="tts-options">
                         <label class="tts-check"><input type="checkbox" id="tts-auto-advance" checked onchange="saveTTSSettings()"> 自动翻页</label>
+                        <label class="tts-check" title="关闭后只高亮当前段落，可自由浏览正文"><input type="checkbox" id="tts-follow" checked onchange="saveTTSSettings()"> 跟随朗读</label>
                         <label class="tts-check" title="跳过目录章节"><input type="checkbox" id="tts-skip-toc" checked onchange="saveTTSSettings()"> 跳过目录</label>
                         <label class="tts-check" title="跳过版权信息章节"><input type="checkbox" id="tts-skip-copyright" checked onchange="saveTTSSettings()"> 跳过版权</label>
                     </div>
@@ -614,7 +643,7 @@
                     {% endif %}
                 </div>
                 <details class="tts-group">
-                    <summary>预加载与缓存</summary>
+                    <summary>预加载与浏览器缓存</summary>
                     <div class="tts-stack">
                         <div class="tts-field">
                             <label for="tts-preload-count">预加载段数</label>
@@ -623,7 +652,7 @@
                         </div>
                         <div class="tts-pair">
                             <label class="tts-field">
-                                缓存条数上限
+                                浏览器条数上限
                                 <input type="number" id="tts-preload-max-items" value="300" min="0" step="1">
                             </label>
                             <label class="tts-field">
@@ -631,6 +660,7 @@
                                 <input type="number" id="tts-preload-max-mb" value="512" min="0" step="1">
                             </label>
                         </div>
+                        <small>任一上限设为 0 会清空并停用浏览器预加载缓存。</small>
                         <button type="button" onclick="applyPreloadLimits()">应用缓存上限</button>
                         <div class="tts-field">
                             <label for="tts-preload-filter">本地缓存范围</label>
@@ -651,11 +681,34 @@
                             <button type="button" onclick="showLocalPreloadStats()">统计本地缓存</button>
                             <button type="button" onclick="clearLocalPreloadCache()" class="tts-danger">清空本地缓存</button>
                         </div>
-                        {% if not lan %}
-                        <button type="button" onclick="clearTTSCache()" class="tts-danger">清空本地和服务端缓存</button>
-                        {% endif %}
                     </div>
                 </details>
+                {% if not lan %}
+                <details class="tts-group" id="disk-cache">
+                    <summary>电脑音频缓存</summary>
+                    <div class="tts-stack">
+                        <div class="disk-summary">
+                            <div><strong id="disk-size">正在读取…</strong><small id="disk-count"></small></div>
+                            <button type="button" id="disk-refresh">刷新</button>
+                        </div>
+                        <div class="tts-pair">
+                            <label class="tts-field">容量上限（MB）
+                                <input id="disk-limit" type="number" min="0" max="1048576" step="1" required disabled>
+                            </label>
+                            <label class="tts-field">本次额外清理
+                                <select id="disk-days" disabled>
+                                    <option value="0">不按时间清理</option>
+                                    {% for days in (7, 30, 90) %}<option value="{{ days }}">{{ days }} 天前生成的音频</option>{% endfor %}
+                                </select>
+                            </label>
+                        </div>
+                        <small>电脑容量设为 0 表示不限。超过上限时，优先清理最早生成的音频。浏览器缓存不受影响。</small>
+                        <button type="button" id="disk-preview" disabled>预览并设置</button>
+                        <div id="disk-status" role="status"></div>
+                        <button type="button" onclick="clearTTSCache()" class="tts-danger">清空本地和服务端缓存</button>
+                    </div>
+                </details>
+                {% endif %}
         </div>
         <div id="settings-status" role="status"></div>
     </dialog>
@@ -713,6 +766,8 @@
     <script src="{{ asset_url('js/reader.js') }}"></script>
     <script src="{{ asset_url('js/ui.js') }}"></script>
     <script src="{{ asset_url('js/reader-layout.js') }}"></script>
+    <script src="{{ asset_url('js/listening.js') }}"></script>
+    {% if not lan %}<script src="{{ asset_url('js/disk-cache.js') }}"></script>{% endif %}
     {% if reading_tools %}
     <script src="{{ asset_url('js/text-anchors.js') }}"></script>
     <script src="{{ asset_url('js/reading-tools.js') }}"></script>

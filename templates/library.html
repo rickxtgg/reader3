@@ -110,7 +110,7 @@
                     <div class="cover">
                         <span class="cover-fallback">{{ icon('book') }}<span>{{ book.title }}</span></span>
                         {% if book.cover %}
-                        <img src="/read/{{ book.id|urlencode }}/images/{{ book.cover|urlencode }}?dir={{ book.location|urlencode }}" alt="" class="book-cover" loading="lazy" onerror="this.remove()">
+                        <img src="/read/{{ book.id|urlencode }}/images/{{ book.cover|urlencode }}?dir={{ book.location|urlencode }}" alt="" class="book-cover" loading="lazy" decoding="async" onerror="this.remove()">
                         {% endif %}
                     </div>
                     <div class="book-copy">
@@ -239,7 +239,11 @@
                 if (event.persisted) refreshPositions();
             });
             window.addEventListener('storage', event => {
-                if (!event.key || event.key.startsWith('reader3_scroll_')) refreshPositions();
+                if (!event.key) refreshPositions();
+                else if (event.key.startsWith('reader3_scroll_')) {
+                    ReadingPosition.refreshShelf(event.key);
+                    window.Shelf?.showRecent();
+                }
             });
         }
         const JOB_POLL_INTERVAL_MS = 2000;

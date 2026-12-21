@@ -64,7 +64,7 @@
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || settings.open ||
         event.target.closest?.('dialog') ||
-        document.getElementById('appearance').matches(':popover-open')) return;
+        document.querySelector(':popover-open')) return;
     if (drawer.matches && !sidebar.hidden) {
       setToc(false);
       toggle.focus();

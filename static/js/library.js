@@ -1,12 +1,25 @@
 window.Shelf = (() => {
   const byId = id => document.getElementById(id);
-  const cards = () => [...document.querySelectorAll('.book-card')];
+  // 导入或移入备份区会整体替换书架。每次换架只索引一次书卡和检索文字。
+  let indexedGrid, indexedCards;
+  const titles = new WeakMap(), checkboxes = new WeakMap();
+  function cards() {
+    const grid = byId('book-cards');
+    if (grid !== indexedGrid) {
+      indexedGrid = grid;
+      indexedCards = [...document.querySelectorAll('.book-card')];
+    }
+    return indexedCards;
+  }
   const search = byId('search');
   const selectAll = byId('select-all');
   const batch = byId('batch');
   const manage = byId('manage');
   const recent = byId('recent');
-  const checked = card => card.querySelector('.book-select');
+  function checked(card) {
+    if (!checkboxes.has(card)) checkboxes.set(card, card.querySelector('.book-select'));
+    return checkboxes.get(card);
+  }
 
   function applyTheme() {
     try {
@@ -24,7 +37,9 @@ window.Shelf = (() => {
   }
   applyTheme();
   window.addEventListener('pageshow', applyTheme);
-  window.addEventListener('storage', applyTheme);
+  window.addEventListener('storage', event => {
+    if (!event.key || event.key === 'reader3_theme') applyTheme();
+  });
   try { setView(localStorage.getItem('reader3_view') === 'list' ? 'list' : 'grid'); } catch {}
   for (const button of document.querySelectorAll('[data-view]')) {
     button.addEventListener('click', () => {
@@ -211,13 +226,18 @@ window.Shelf = (() => {
     const query = search.value.trim().toLowerCase();
     document.body.classList.toggle('searching', Boolean(query));
     const all = cards();
+    const visible = [];
     for (const card of all) {
-      const text = card.querySelector('.book-title').textContent + ' ' + card.querySelector('.author').textContent;
-      card.hidden = !text.toLowerCase().includes(query);
+      if (query && !titles.has(card)) {
+        const text = card.querySelector('.book-title').textContent + ' ' + card.querySelector('.author').textContent;
+        titles.set(card, text.toLowerCase());
+      }
+      const hidden = !!query && !titles.get(card).includes(query);
+      if (card.hidden !== hidden) card.hidden = hidden;
+      if (!hidden) visible.push(card);
       // 筛选后不能把已不可见的书交给批量操作。
-      if (batch && (card.hidden || batch.hidden)) checked(card).checked = false;
+      if (batch && (hidden || batch.hidden) && checked(card).checked) checked(card).checked = false;
     }
-    const visible = all.filter(card => !card.hidden);
     byId('book-count').textContent = visible.length + ' 本';
     byId('no-results').hidden = !all.length || visible.length > 0;
     if (!manage) return;
@@ -253,5 +273,5 @@ window.Shelf = (() => {
     filter();
     if (fetchedGrid !== byId('book-cards')) refreshHandoffs();
   }
-  return { open, refresh };
+  return { open, refresh, showRecent };
 })();

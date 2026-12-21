@@ -54,7 +54,7 @@ function reader(server = {}, saved = {}) {
     section('function onTTSEngineChange()', 'function syncReaderChrome()'),
     section('function updateEngineSettingsVisibility()', '// GPT-SoVITS 辅助函数'),
     section('async function persistPreloadCount(', '// 内存中的缓存状态'),
-    section('function enqueueMoreFetches()', '// 检查是否应该开始预加载下一章'),
+    section('function enqueueMoreFetches()', 'async function preloadNextChapter()'),
     moduleSource,
   ].join('\n'), page);
   return {
@@ -81,6 +81,19 @@ test('first use applies server engine, voice and signed Edge settings before aut
   assert.ok(settings >= 0 && settings < html.indexOf("asset_url('js/reader.js')"));
   const load = readerScript.indexOf('loadTTSSettings();');
   assert.ok(load >= 0 && load < readerScript.indexOf('checkAutoPlay();'));
+});
+
+test('follow mode defaults on and can be disabled independently of the speech engine', () => {
+  const first = reader();
+  first.settings.load();
+  assert.equal(first.fields['tts-follow'].checked, true);
+  first.fields['tts-follow'].checked = false;
+  first.settings.save();
+  assert.equal(first.saved().follow, false);
+  const next = reader({}, first.saved());
+  next.settings.load();
+  assert.equal(next.fields['tts-follow'].checked, false);
+  assert.equal(next.params().follow, undefined);
 });
 
 test('paired devices keep preload changes local and omit desktop speech settings', async () => {

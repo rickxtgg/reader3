@@ -1,0 +1,80 @@
+/* 朗读控制根据实际正文宽度换行，也适用于展开目录的平板横屏。 */
+#tts-panel { container: player / inline-size; }
+#tts-panel .strip { width: min(100% - 32px, 890px); }
+#speech-prev .icon { transform: rotate(180deg); }
+#spoken-position, #sleep-compact {
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 450;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+#sleep-compact { display: none; color: var(--accent); }
+#sleep-btn { font-variant-numeric: tabular-nums; }
+#sleep-btn.active, body:has(#sleep-menu:popover-open) #sleep-btn {
+    color: var(--accent);
+    background: var(--tint);
+}
+#sleep-menu {
+    position: fixed;
+    margin: 0;
+    inset: auto;
+    padding: 0;
+    width: min(306px, 100vw - 24px);
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    box-shadow: var(--shadow);
+}
+#sleep-menu .panel-header { font-weight: 600; }
+.sleep-body { display: grid; gap: 12px; padding: 16px 18px 18px; }
+#sleep-state { margin: 0; color: var(--accent); font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.sleep-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.sleep-body button { min-height: 39px; background: var(--soft); color: var(--accent); padding-inline: 8px; }
+.sleep-body button:hover { background: var(--tint); }
+.sleep-body button[aria-pressed=true], #sleep-custom button { background: var(--accent); color: var(--on-accent); }
+#sleep-custom { display: flex; gap: 9px; align-items: center; color: var(--muted); }
+#sleep-custom button { padding-inline: 15px; }
+#sleep-custom input {
+    width: 0;
+    flex: 1;
+    min-width: 0;
+    font-size: 16px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    color: var(--text);
+    background: var(--paper);
+}
+#sleep-cancel { background: none; color: var(--danger); border: 1px solid var(--line); }
+.sleep-body small { color: var(--muted); line-height: 1.6; }
+#tts-settings-content .tts-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@container player (max-width: 785px) {
+    #tts-panel .strip button:not(.round) { width: 36px; padding: 0; }
+    #tts-panel :is(#voice-btn, #tts-resume-btn, #sleep-btn) span, #tts-panel .divider { display: none; }
+    #sleep-compact:not([hidden]) { display: inline; }
+}
+@container player (max-width: 605px) {
+    #tts-panel .strip {
+        width: min(100% - 24px, 420px);
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        padding-block: 8px max(10px, env(safe-area-inset-bottom));
+        gap: 6px 1px;
+    }
+    #tts-panel .now-reading { order: -2; flex: 0 0 calc(100% - 46px); margin: 0; padding-left: 6px; }
+    #tts-panel .engine-name { gap: 8px; font-size: 13px; }
+    #engine-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #tts-status { font-size: 12px; }
+    #tts-panel .collapse { order: -1; }
+    #tts-panel .strip button:not(.round) { width: min(12vw, 40px); min-height: 40px; }
+    #tts-panel #tts-resume-btn { margin-left: 6px; }
+}
+@container player (max-width: 345px) {
+    #tts-panel .strip button:not(.round) { width: 34px; }
+    #tts-panel .engine-name .icon { display: none; }
+}

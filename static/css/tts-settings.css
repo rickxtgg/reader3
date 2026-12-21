@@ -195,6 +195,22 @@
     color: var(--muted);
 }
 
+.disk-summary {
+    background: var(--soft);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 14px;
+    border-radius: 12px;
+    gap: 12px;
+}
+.disk-summary strong { display: block; font-size: 19px; font-variant-numeric: tabular-nums; color: var(--accent); }
+#disk-cache .tts-pair { grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); }
+.tts-group small { color: var(--muted); line-height: 1.6; font-size: 12px; }
+#disk-status { color: var(--accent); font-size: 13px; }
+#disk-status:empty { display: none; }
+#disk-status.error { color: var(--danger); }
+
 /* 窄屏给路径和长预设名称留出完整的一行。 */
 @media (max-width: 380px) {
     .tts-inline:has(button + button) {

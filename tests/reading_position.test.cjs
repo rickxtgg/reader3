@@ -195,17 +195,63 @@ test('narration scrolling preserves a pending manual position until the user tak
 test('resume links are ready before cover images load and refreshed on browser back', () => {
   const library = readFileSync(path.join(__dirname, '../templates/library.html'), 'utf8');
   const p = page(new Map(), 'shelf');
-  let count = 0;
-  p.context.ReadingPosition.refreshShelf = () => count++;
+  const updates = [];
+  p.context.ReadingPosition.refreshShelf = key => updates.push(key);
   vm.runInNewContext(library.slice(library.indexOf('if (window.ReadingPosition)'),
     library.indexOf('const JOB_POLL_INTERVAL_MS')), p.context);
-  assert.equal(count, 1);
+  assert.deepEqual(updates, [undefined]);
   p.events.pageshow({ persisted: false });
-  assert.equal(count, 1);
+  assert.equal(updates.length, 1);
   p.events.pageshow({ persisted: true });
-  assert.equal(count, 2);
-  p.events.storage({ key: 'reader3_scroll_shelf' });
-  assert.equal(count, 3);
+  p.events.storage({ key: 'reader3_device_id' });
+  p.events.storage({ key: p.key });
+  p.events.storage({ key: null });
+  assert.deepEqual(updates, [undefined, undefined, p.key, undefined]);
+});
+
+test('a position update or deletion refreshes only the matching copy without rescanning the shelf', () => {
+  const storage = new Map();
+  const p = page(storage, 'a & b');
+  const first = link('a & b'), other = link('other');
+  p.links.push(first, other);
+  p.refresh();
+  const reads = [];
+  p.context.localStorage.getItem = key => {
+    reads.push(key);
+    return storage.get(key) ?? null;
+  };
+  p.context.document.querySelectorAll = () => assert.fail('unexpected full shelf scan');
+  storage.set(p.key, JSON.stringify({ chapter: 1, href: 'chapter#2.xhtml', scroll: 0.5, timestamp: 100 }));
+  p.refresh(p.key);
+  assert.equal(first.hidden, false);
+  assert.equal(Number(first.dataset.lastRead), 100);
+  assert.deepEqual(Object.fromEntries(new URL(first.href).searchParams), {
+    dir: 'a & b', resume_chapter: '1', resume_href: 'chapter#2.xhtml',
+  });
+  storage.delete(p.key);
+  p.refresh(p.key);
+  assert.equal(first.hidden, true);
+  assert.equal(Number(first.dataset.lastRead), 0);
+  assert.deepEqual(Object.fromEntries(new URL(first.href).searchParams), { dir: 'a & b' });
+  assert.equal(other.hidden, true);
+  assert.deepEqual(reads, [p.key, p.key]);
+});
+
+test('a replacement shelf rebuilds the link index before a targeted position refresh', () => {
+  const storage = new Map();
+  const p = page(storage, 'shelf');
+  let grid = {};
+  p.context.document.getElementById = id => id === 'book-cards' ? grid : null;
+  const old = link('shelf');
+  p.links.push(old);
+  p.refresh();
+  grid = {};
+  const current = link('shelf');
+  p.links[0] = current;
+  storage.set(p.key, JSON.stringify({ chapter: 1, scroll: 0.4 }));
+  p.refresh(p.key);
+  assert.equal(current.hidden, false);
+  assert.equal(old.hidden, true);
 });
 
 test('pagehide flushes only a pending scroll and the shelf resumes the right copy', () => {

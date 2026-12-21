@@ -405,6 +405,7 @@ let ttsParagraphs = [];
 let ttsCurrentIndex = 0;
 let ttsIsPlaying = false;
 let ttsIsPaused = false;
+let pausedSelection = null;
 let playbackRevision = 0;
 let ttsStopping = null;
 let playbackFailure = null;
@@ -430,6 +431,7 @@ function onTTSEngineChange() {
 }
 
 function syncReaderChrome() {
+    window.Listening?.syncControls();
     const open = document.getElementById('tts-panel').classList.contains('visible');
     document.getElementById('btn-tts').setAttribute('aria-expanded', open);
     const engine = document.getElementById('tts-engine');
@@ -612,7 +614,7 @@ function initTTSParagraphs(doPreload = true) {
         pendingResumeParagraph = null;
         if (Number.isSafeInteger(target) && target >= 0 && target < ttsParagraphs.length) {
             ttsCurrentIndex = target;
-            highlightParagraph(target, 'auto');
+            highlightParagraph(target, 'locate');
             updateTTSProgress();
             updateTTSStatus('已定位到上次朗读位置');
             showMessage('success', `已定位到本章第 ${target + 1} 段`);
@@ -632,8 +634,9 @@ function highlightParagraph(index, behavior = 'smooth') {
     const para = ttsParagraphs[index];
     if (!para) return;
     para.node.classList.add('tts-highlight');
+    if (behavior !== 'locate' && document.getElementById('tts-follow')?.checked === false) return;
     window.ReadingPosition?.ignoreScroll?.();
-    para.node.scrollIntoView({ behavior: behavior === 'auto' ? 'auto' : 'smooth', block: 'center' });
+    para.node.scrollIntoView({ behavior: behavior === 'auto' || behavior === 'locate' ? 'auto' : 'smooth', block: 'center' });
 }
 
 let progressSaveErrorShown = false;
@@ -751,6 +754,7 @@ function toggleTTSSettings() {
     updateEngineSettingsVisibility();
     document.getElementById('settings-status').textContent = '';
     dialog.showModal();
+    window.DiskCache?.refresh();
 }
 
 function updateEngineSettingsVisibility() {
@@ -1452,6 +1456,7 @@ function handleTTSError(error, index) {
 }
 
 function updateTTSProgress() {
+    window.Listening?.syncControls();
     const progress = ttsParagraphs.length > 0
         ? (ttsCurrentIndex / ttsParagraphs.length) * 100
         : 0;
@@ -1636,13 +1641,7 @@ function updatePreloadCount() {
     TTS_PRELOAD_COUNT = count;
     if (ttsIsPlaying) {
         enqueueMoreFetches();
-        if (nextChapterPreloadStarted && count === 0) {
-            window.TTS.stopPreloadQueue();
-            nextChapterParagraphs = [];
-            nextChapterPreloadStarted = false;
-            if (nextPreloadTimer) clearInterval(nextPreloadTimer);
-            nextPreloadTimer = null;
-        }
+        if (count === 0) stopNextChapterPreload();
     }
     saveTTSSettings();
     // 仅在用户修改段数时写入默认值；连续修改按输入顺序提交。
@@ -2436,10 +2435,19 @@ function enqueueMoreFetches() {
 
 // 检查是否应该开始预加载下一章
 function checkStartNextChapterPreload() {
-    if (!ttsIsPlaying || TTS_PRELOAD_COUNT === 0 || nextChapterPreloadStarted) return;
+    if (!ttsIsPlaying || TTS_PRELOAD_COUNT === 0 || nextChapterPreloadStarted || window.Listening?.chapterOnly()) return;
     if (nextFetchIndex < ttsParagraphs.length || ttsFetchQueue.length > 0) return;
     if (!ttsAutoAdvance || CHAPTER_INDEX >= TOTAL_CHAPTERS - 1) return;
     preloadNextChapter();
+}
+
+function stopNextChapterPreload() {
+    if (!nextChapterPreloadStarted) return;
+    nextChapterPreloadStarted = false;
+    nextChapterParagraphs = [];
+    if (nextPreloadTimer) clearInterval(nextPreloadTimer);
+    nextPreloadTimer = null;
+    window.TTS?.stopPreloadQueue?.();
 }
 
 // 预加载下一章的段落
@@ -2717,8 +2725,28 @@ function scheduleNextChapter() {
     const revision = playbackRevision;
     setTimeout(() => {
         if (revision !== playbackRevision || !ttsAutoAdvance) return;
-        window.location.href = bookReadUrl(CHAPTER_INDEX + 1, { autoplay: '1' });
+        if (window.Listening?.chapterOnly() || window.Listening?.expired()) {
+            window.Listening.clear();
+            updateTTSStatus('定时已结束，已停止朗读');
+            return;
+        }
+        const params = { autoplay: '1' };
+        const deadline = window.Listening?.deadline();
+        if (deadline) params.sleep_until = deadline;
+        window.location.href = bookReadUrl(CHAPTER_INDEX + 1, params);
     }, 0);
+}
+
+function jumpSpokenParagraph(delta) {
+    if (!ttsIsPlaying || ttsStopping || playbackFailure) return;
+    const target = ttsCurrentIndex + delta;
+    if (!ttsParagraphs[target]) return;
+    if (!ttsIsPaused) return ttsPlay(true, target);
+    // 暂停时只移动选择，点击继续才丢弃旧音频并从目标段落发声。
+    pausedSelection = ttsCurrentIndex = target;
+    updateTTSProgress();
+    highlightParagraph(target, 'locate');
+    updateTTSStatus('已暂停，继续时从第 ' + (target + 1) + ' 段朗读');
 }
 
 async function ttsPlay(forceRestart = false, manualStartIndex = null, autoAdvance = false) {
@@ -2728,6 +2756,10 @@ async function ttsPlay(forceRestart = false, manualStartIndex = null, autoAdvanc
     }
     if (ttsIsPlaying && !ttsIsPaused && !forceRestart) return;
     if (playbackFailure?.expired) return retrySpeech();
+    if (ttsIsPaused && !forceRestart && pausedSelection !== null) {
+        manualStartIndex = pausedSelection;
+        forceRestart = true;
+    }
     // 等待浏览器允许播放时，保留续章语义。再次点击应从新章开头播放。
     if (manualStartIndex === null && !forceRestart) {
         manualStartIndex = playbackFailure?.index ?? requestedStart?.index ?? null;
@@ -2862,6 +2894,7 @@ async function ttsPlay(forceRestart = false, manualStartIndex = null, autoAdvanc
     ttsIsPaused = false;
     fetchFailed = false;
     ttsCurrentIndex = startIndex;
+    updateTTSProgress();
     ttsNextPlayIndex = startIndex;
     ttsFetchQueue = [];
     ttsReadyQueue = {};
@@ -2877,8 +2910,8 @@ async function ttsPlay(forceRestart = false, manualStartIndex = null, autoAdvanc
     document.getElementById('tts-pause').hidden = false;
 
     // 高亮起始段落
-    if (startIndex > 0) {
-        highlightParagraph(startIndex, 'smooth');
+    if (startIndex > 0 || manualStart) {
+        highlightParagraph(startIndex, manualStart ? 'locate' : 'smooth');
     }
 
     // 添加初始获取任务
@@ -2906,7 +2939,7 @@ async function ttsPause() {
     document.getElementById('tts-play').hidden = false;
     document.getElementById('tts-pause').hidden = true;
 
-    const shownIndex = globalCurrentPlayingIndex >= 0 ? globalCurrentPlayingIndex : ttsCurrentIndex;
+    const shownIndex = pausedSelection ?? (globalCurrentPlayingIndex >= 0 ? globalCurrentPlayingIndex : ttsCurrentIndex);
     const para = ttsParagraphs[shownIndex];
     if (para) {
         updateTTSStatus('已暂停: ' + para.text.substring(0, 30) + '...');
@@ -2919,6 +2952,8 @@ async function ttsPause() {
 async function releasePlayback() {
     ttsIsPlaying = false;
     ttsIsPaused = false;
+    pausedSelection = null;
+    window.Listening?.syncControls();
     abortAllFetches();
     try { window.TTS && window.TTS.stopPreloadQueue && window.TTS.stopPreloadQueue(); } catch {}
 
@@ -2966,20 +3001,26 @@ function ensurePlaybackStopped() {
     return ttsStopping;
 }
 
-async function ttsStop(isChapterEnd = false) {
+async function ttsStop(isChapterEnd = false, reason = '') {
+    const endHere = isChapterEnd && window.Listening?.chapterOnly();
+    if (!isChapterEnd || endHere || !ttsAutoAdvance || CHAPTER_INDEX >= TOTAL_CHAPTERS - 1) {
+        window.Listening?.clear();
+    }
     requestedStart = null;
     showPlaybackFailure(null);
     const revision = ++playbackRevision;
     await ensurePlaybackStopped();
     if (revision !== playbackRevision) return;
     // 如果是章节结束且开启了自动翻页
-    if (isChapterEnd && ttsAutoAdvance && CHAPTER_INDEX < TOTAL_CHAPTERS - 1) {
+    if (endHere) {
+        updateTTSStatus('本章朗读完成，已按定时停止');
+    } else if (isChapterEnd && ttsAutoAdvance && CHAPTER_INDEX < TOTAL_CHAPTERS - 1) {
         updateTTSStatus('本章朗读完成，正在跳转下一章...');
         scheduleNextChapter();
     } else if (isChapterEnd) {
         updateTTSStatus(CHAPTER_INDEX === TOTAL_CHAPTERS - 1 ? '全书朗读完成' : '本章朗读完成');
     } else {
-        updateTTSStatus('已停止');
+        updateTTSStatus(reason || '已停止');
     }
 }
 
@@ -3007,6 +3048,7 @@ async function clearTTSCache() {
         const failed = [];
         if (!local.value) failed.push('浏览器');
         if (!server.value) failed.push('服务端');
+        window.DiskCache?.refresh();
         updateTTSStatus(failed.length ? failed.join('和') + '缓存清除失败' : '缓存已清除');
     } catch (e) {
         console.error('[TTS] 清除缓存失败:', e);
@@ -3023,6 +3065,11 @@ async function checkAutoPlay() {
     window.history.replaceState({}, '', bookReadUrl(CHAPTER_INDEX));
     if (playbackRevision !== 0) return;
     if (!document.getElementById('tts-panel').classList.contains('visible')) toggleTTSPanel();
+    if (window.Listening?.expired()) {
+        window.Listening.clear();
+        updateTTSStatus('定时时间已到，已停止朗读');
+        return;
+    }
     if (!CONTINUE_LISTENING) return ttsPlay(false, null, true);
 
     // 书架可能来自浏览器历史，按最新记录校验后再开始播放。
