@@ -19,6 +19,7 @@
     <link rel="stylesheet" href="{{ asset_url('css/reader.css') }}">
     <link rel="stylesheet" href="{{ asset_url('css/tts-settings.css') }}">
     <link rel="stylesheet" href="{{ asset_url('css/dialogs.css') }}">
+    {% if reading_tools %}<link rel="stylesheet" href="{{ asset_url('css/reading-tools.css') }}">{% endif %}
 </head>
 <body>
     {% macro icon(name) -%}
@@ -28,6 +29,11 @@
         <defs>
             <path id="ui-book" d="M12 6Q7 2 2 5v15q5-3 10 0 5-3 10 0V5q-5-3-10 1v14"/>
             <path id="ui-list" d="M4 6h.5M4 12h.5M4 18h.5M9 6h12M9 12h12M9 18h12"/>
+            <g id="ui-find"><circle cx="10.5" cy="10.5" r="6.75"/><path d="m16 16 5 5"/></g>
+            <path id="ui-bookmark" d="M5 5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16l-7-4.5L5 21Z"/>
+            <path id="ui-pen" d="m4 16 12-12q1.5-1.5 3 0l1 1q1.5 1.5 0 3L8 20l-5 1zM14 6l4 4M13 20h8"/>
+            <path id="ui-marker" d="m4 15 5-5 6 6-4 4H5l-2-2zM9 10l7-7 6 6-7 7M3 21h18"/>
+            <path id="ui-plus" d="M12 5v14M5 12h14"/>
             <path id="ui-paragraph" d="M4 5h16M4 10h16M4 15h11M4 20h8M16 21l5-5-2-2-5 5v2z"/>
             <path id="ui-headphones" d="M3 15v-3a9 9 0 0 1 18 0v3M3 14q0-1 1-1h3v7H5q-2 0-2-2zM21 14q0-1-1-1h-3v7h2q2 0 2-2z"/>
             <path id="ui-close" d="m6 6 12 12M6 18 18 6"/>
@@ -47,7 +53,9 @@
         <a href="/" class="nav-home" title="返回书库" aria-label="返回书库">{{ icon('book') }}<span>书库</span></a>
         <span class="divider"></span>
         <button id="toggle-toc" aria-controls="sidebar" aria-label="目录" title="目录">{{ icon('list') }}<span>目录</span></button>
+        {% if reading_tools %}<button id="find-book" aria-label="全文搜索" title="全文搜索（/）" aria-haspopup="dialog" aria-controls="reading-tools">{{ icon('find') }}<span>搜索</span></button>{% endif %}
         <div class="book-title" title="{{ book.metadata.title }}">{{ book.metadata.title }}</div>
+        {% if reading_tools %}<button id="open-marks" aria-label="书签与笔记" title="书签与笔记" aria-haspopup="dialog" aria-controls="reading-tools">{{ icon('bookmark') }}<span>书签</span></button>{% endif %}
         <button id="paragraph-fab" title="段落工具" aria-label="段落工具" aria-controls="paragraph-toolbar" aria-expanded="false">{{ icon('paragraph') }}<span>段落</span></button>
         <button id="appearance-btn" popovertarget="appearance" aria-label="排版" title="排版"><b>Aa</b><span>排版</span></button>
         <button id="btn-tts" onclick="toggleTTSPanel()" aria-controls="tts-panel" aria-expanded="false" title="朗读">{{ icon('headphones') }}朗读</button>
@@ -151,6 +159,7 @@
             <button class="from-here" onclick="startReadFromHere()">{{ icon('play') }}从这里朗读</button>
             <button onclick="saveProgressToHere()">保存进度</button>
             <button onclick="copyParagraphText()">复制文本</button>
+            {% if reading_tools %}<button id="note-paragraph">写笔记</button>{% endif %}
             <button class="square close" onclick="hideParagraphToolbar()" aria-label="关闭段落工具">{{ icon('close') }}</button>
         </div>
     </section>
@@ -651,6 +660,8 @@
         <div id="settings-status" role="status"></div>
     </dialog>
 
+    {% if reading_tools %}{% include "reading_tools.html" %}{% endif %}
+
     <!-- 主内容区 -->
     <main id="main"
          data-book-id="{{ book_id }}"
@@ -702,5 +713,9 @@
     <script src="{{ asset_url('js/reader.js') }}"></script>
     <script src="{{ asset_url('js/ui.js') }}"></script>
     <script src="{{ asset_url('js/reader-layout.js') }}"></script>
+    {% if reading_tools %}
+    <script src="{{ asset_url('js/text-anchors.js') }}"></script>
+    <script src="{{ asset_url('js/reading-tools.js') }}"></script>
+    {% endif %}
 </body>
 </html>

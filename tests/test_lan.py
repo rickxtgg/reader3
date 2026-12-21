@@ -42,6 +42,9 @@ class LanTests(unittest.TestCase):
                                  TRASH_INDEX=str(root / "trash.json"), _book_cache=server.OrderedDict())
         patches.start()
         self.addCleanup(patches.stop)
+        annotations = patch.object(server.reading_tools, "ANNOTATIONS_FILE", root / "annotations.json")
+        annotations.start()
+        self.addCleanup(annotations.stop)
         self.app = lan.create_app(lan.private_interface("192.168.1.3/24"))
         self.pc = self.client(self.PC, "127.0.0.1")
         self.phone = self.client(self.MOBILE, "192.168.1.5")
@@ -74,6 +77,9 @@ class LanTests(unittest.TestCase):
         self.assertEqual(self.phone.get("/api/progress").status_code, 401)
         self.assertEqual(self.phone.get("/api/reading-position").status_code, 401)
         self.assertEqual(self.phone.post("/api/reading-position", json={}).status_code, 401)
+        for action in ("book/search", "annotations/list", "annotations/create", "annotations/edit", "annotations/remove"):
+            self.assertEqual(self.phone.post("/api/" + action, json={}).status_code, 401)
+            self.assertEqual(self.pc.post("/api/" + action, json={}).status_code, 404)
         self.assertEqual(self.phone.get("/api/tts/speak").status_code, 401)
         self.assertEqual(self.phone.get("/static/css/pair.css").status_code, 200)
 
@@ -172,6 +178,147 @@ class LanTests(unittest.TestCase):
             error = self.phone.get("/api/tts/speak", params=params)
             self.assertEqual(error.status_code, 502)
             self.assertNotIn("private-service", error.text)
+
+    def tool_refs(self):
+        key = self.pair().select_one(".resume-link")["data-progress-key"]
+        directory = str(self.shelf)
+        desktop = dict(book_id="sample_data", directory=directory,
+                       progress_key=self.server._progress_storage_key("sample_data", directory))
+        mobile = dict(book_id="sample_data", directory=key, progress_key=key)
+        return desktop, mobile
+
+    def tool(self, client, action, ref, **data):
+        response = client.post("/api/" + action, json={**ref, **data})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["content-type"], "application/json")
+        if client is self.phone or action in {"book/search", "annotations/list"}:
+            self.assertEqual(response.headers["cache-control"], "no-store")
+        if client is self.phone:
+            for private in ("private-shelf", "private-ref.wav", "private-service"):
+                self.assertNotIn(private, response.text)
+        return response.json()
+
+    def test_reader_tools_available_on_desktop_and_paired_devices(self):
+        key = self.pair().select_one(".resume-link")["data-progress-key"]
+        for client, directory in [(self.desktop, str(self.shelf)), (self.phone, key)]:
+            page = client.get("/read/sample_data/0", params={"dir": directory})
+            html = BeautifulSoup(page.text, "html.parser")
+            self.assertEqual([btn["data-view"] for btn in html.select("#reading-tools [data-view]")],
+                             ["search", "bookmark", "highlight"])
+            self.assertEqual([radio["value"] for radio in html.select("#mark-editor [name=color]")],
+                             ["yellow", "green", "blue", "pink"])
+            self.assertIn("已配对设备", html.select_one("#study-sharing").get_text())
+            self.assertIsNotNone(html.select_one("#note-paragraph"))
+            self.assertIsNotNone(html.select_one("#selection-tools #highlight-text"))
+            self.assertIsNone(html.select_one("#book-content dialog"))
+            scripts = [s["src"].split("?")[0] for s in html.select("script[src]")]
+            self.assertLess(scripts.index("/static/js/text-anchors.js"), scripts.index("/static/js/reading-tools.js"))
+            for asset in ("js/text-anchors.js", "js/reading-tools.js", "css/reading-tools.css"):
+                url = self.server.asset_url(asset)
+                self.assertIn(url, page.text)
+                self.assertEqual(client.get(url).status_code, 200)
+
+    def test_book_search_returns_same_order_and_offset_on_both_endpoints(self):
+        path = self.shelf / "sample_data" / "book.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["spine"].append(dict(id="two", href="two.xhtml", title="第二节", order=1,
+                                  content="<p>重读第<em>一</em>章</p>", text="重读第 一 章"))
+        self.server.write_json_atomic(path, data)
+        desktop, mobile = self.tool_refs()
+        for client, ref in [(self.desktop, desktop), (self.phone, mobile)]:
+            result = self.tool(client, "book/search", ref, query="第一章", offset=1)
+            self.assertEqual(result, {"total": 2, "results": [{
+                "chapter_index": 1, "chapter_title": "第二节", "before": "重读",
+                "match": "第 一 章", "after": "", "occurrence": 0,
+            }]})
+            for extra in [dict(query=" \t"), dict(offset=-1), dict(query="文" * 101), dict(path=str(path))]:
+                body = {**ref, "query": "第一章", **extra}
+                self.assertEqual(client.post("/api/book/search", json=body).status_code, 422)
+        self.phone.post("/logout")
+        self.assertEqual(self.phone.post("/api/book/search", json={**mobile, "query": "图"}).status_code, 401)
+        self.assertEqual(self.phone.post("/api/annotations/list", json=mobile).status_code, 401)
+
+    def test_shared_bookmarks_and_highlights_keep_notes_as_data_and_reject_stale_updates(self):
+        desktop, mobile = self.tool_refs()
+        anchor = dict(chapter_index=0, chapter_href="one.xhtml", quote="第一章", start=0, end=3)
+        bookmark = self.tool(self.desktop, "annotations/create", desktop, kind="bookmark", **anchor)
+        note = '原文 <em>第一章</em> & "图例"'
+        mark = self.tool(self.phone, "annotations/create", mobile, kind="highlight", note=note, **anchor)
+        self.assertEqual(mark["note"], note)
+        self.assertNotEqual(mark["id"], bookmark["id"])
+        self.assertEqual(self.tool(self.phone, "annotations/list", mobile)["items"], [mark, bookmark])
+        self.assertEqual(self.tool(self.desktop, "annotations/list", desktop, chapter_index=0)["items"], [mark])
+        self.assertEqual(self.tool(self.phone, "annotations/list", mobile, chapter_index=1)["items"], [])
+        page = self.phone.get("/read/sample_data/0", params={"dir": mobile["directory"]})
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn("图例", page.text)
+
+        identity = dict(id=mark["id"], version=mark["version"])
+        updated = self.tool(self.desktop, "annotations/edit", desktop, **identity, color="green", note="新版")
+        self.assertEqual((updated["version"], updated["note"], updated["color"]), (2, "新版", "green"))
+        for action, fields in [("edit", dict(color="blue", note="旧版")), ("remove", {})]:
+            body = {**mobile, **identity, **fields}
+            self.assertEqual(self.phone.post("/api/annotations/" + action, json=body).status_code, 409)
+        self.assertEqual(self.tool(self.phone, "annotations/list", mobile)["items"], [updated, bookmark])
+        self.tool(self.phone, "annotations/remove", mobile, id=mark["id"], version=updated["version"])
+        self.assertEqual(self.tool(self.desktop, "annotations/list", desktop)["items"], [bookmark])
+
+    def test_same_name_copies_isolate_search_and_annotations_and_reject_private_paths(self):
+        desktop, mobile = self.tool_refs()
+        anchor = dict(kind="highlight", chapter_index=0, chapter_href="one.xhtml", quote="第一章", start=0, end=3)
+        mark = self.tool(self.desktop, "annotations/create", desktop, **anchor)
+        copy = self.shelf.parent / "private-copy" / "sample_data"
+        copy.mkdir(parents=True)
+        data = json.loads((self.shelf / "sample_data" / "book.json").read_text(encoding="utf-8"))
+        data["spine"][0].update(content="<p>副本</p>", text="副本")
+        self.server.write_json_atomic(copy / "book.json", data)
+        self.server.write_json_atomic(copy / "index.json", {"title": "读图", "chapters": 1})
+        self.server.CONFIG["book_directories"].append(str(copy.parent))
+        keys = {link["data-progress-key"] for link in self.pair().select(".resume-link")}
+        keys.remove(mobile["directory"])
+        other_key, = keys
+        other = dict(book_id="sample_data", directory=other_key, progress_key=other_key)
+        self.assertEqual(self.tool(self.phone, "book/search", mobile, query="第一章")["total"], 1)
+        self.assertEqual(self.tool(self.phone, "book/search", other, query="第一章")["total"], 0)
+        self.assertEqual(self.tool(self.phone, "book/search", other, query="副本")["total"], 1)
+        self.assertEqual(self.tool(self.phone, "annotations/list", other)["items"], [])
+        wrong_copy = {**other, "id": mark["id"], "version": mark["version"]}
+        self.assertEqual(self.phone.post("/api/annotations/remove", json=wrong_copy).status_code, 404)
+        for action, fields in [("book/search", dict(query="第一章")), ("annotations/list", {})]:
+            for changes, status in [(dict(directory=str(self.shelf), progress_key=str(self.shelf)), 404),
+                                    (dict(progress_key=other_key), 409), (dict(book_id="../sample_data"), 404)]:
+                response = self.phone.post("/api/" + action, json={**mobile, **fields, **changes})
+                self.assertEqual(response.status_code, status)
+                self.assertNotIn("private-shelf", response.text)
+        for extra in [dict(id=mark["id"]), dict(chapter_title="伪造"), dict(color="url(test)"), dict(end=8)]:
+            body = {**mobile, **anchor, **extra}
+            self.assertEqual(self.phone.post("/api/annotations/create", json=body).status_code, 422)
+        self.assertEqual(self.tool(self.phone, "annotations/list", mobile)["items"], [mark])
+
+    def test_annotations_follow_chapter_reordering_and_reject_replaced_book(self):
+        desktop, mobile = self.tool_refs()
+        anchor = dict(kind="highlight", chapter_index=0, chapter_href="one.xhtml", quote="第一章", start=0, end=3)
+        mark = self.tool(self.phone, "annotations/create", mobile, note="旧记录", **anchor)
+        path = self.shelf / "sample_data" / "book.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["spine"].insert(0, {**data["spine"][0], "href": "intro.xhtml", "id": "intro"})
+        self.server.write_json_atomic(path, data)
+        self.assertEqual(self.tool(self.desktop, "annotations/list", desktop, chapter_index=0)["items"], [])
+        moved, = self.tool(self.phone, "annotations/list", mobile, chapter_index=1)["items"]
+        self.assertEqual(moved["id"], mark["id"])
+        data["spine"].pop()
+        self.server.write_json_atomic(path, data)
+        missing, = self.tool(self.desktop, "annotations/list", desktop)["items"]
+        self.assertIsNone(missing["chapter_index"])
+        self.assertEqual(missing["note"], "旧记录")
+        self.assertEqual(self.phone.post("/api/annotations/create", json={**mobile, **anchor}).status_code, 409)
+        self.server.write_json_atomic(path.with_name("index.json"),
+                                      {"title": "读图", "chapters": 1, "progress_id": "c" * 32})
+        for client, ref in [(self.desktop, desktop), (self.phone, mobile)]:
+            self.assertEqual(client.post("/api/annotations/list", json=ref).status_code, 409)
+            self.assertEqual(client.post("/api/book/search", json={**ref, "query": "第一章"}).status_code, 409)
+        _, replacement = self.tool_refs()
+        self.assertEqual(self.tool(self.phone, "annotations/list", replacement)["items"], [])
 
     def position(self, mobile=None, **changes):
         directory = str(self.shelf)

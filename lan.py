@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 import server
 import reading_positions
+import reading_tools
 from reading_positions import book_key as public_key
 
 PORT = 8124
@@ -265,6 +266,14 @@ def create_app(interface):
         return server.render_chapter(request, book, book_id, chapter_index, directory, directory, settings,
                                      lan=True, storage_key=item["progress_key"])
 
+    def resolve_book(data):
+        if data.progress_key != data.directory:
+            raise HTTPException(409, "书籍已变更")
+        item, book = catalog.load(data.book_id, data.directory)
+        return item["progress_key"], book, item["location"]
+
+    reading_tools.install(app, resolve_book)
+
     @app.get("/api/reading-position")
     async def positions(device_id: reading_positions.DeviceID):
         if catalog.revision != server._shelf_revision():
@@ -273,10 +282,8 @@ def create_app(interface):
 
     @app.post("/api/reading-position")
     async def update_position(data: reading_positions.Update):
-        if data.progress_key != data.directory:
-            raise HTTPException(409, "书籍已变更")
-        item, book = catalog.load(data.book_id, data.directory)
-        return server.store_reading_position(data, book, item["location"], item["progress_key"])
+        key, book, directory = resolve_book(data)
+        return server.store_reading_position(data, book, directory, key)
 
     @app.get("/api/progress")
     async def progress(book_id: str, directory: str, progress_key: str):

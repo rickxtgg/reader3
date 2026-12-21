@@ -62,7 +62,8 @@
     if (event.target === settings && event.clientX < settings.getBoundingClientRect().left) settings.close();
   });
   document.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || event.isComposing || settings.open ||
+    if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || settings.open ||
+        event.target.closest?.('dialog') ||
         document.getElementById('appearance').matches(':popover-open')) return;
     if (drawer.matches && !sidebar.hidden) {
       setToc(false);

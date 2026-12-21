@@ -1,0 +1,223 @@
+/* 书内工具沿用排版主题，不改变正文可用宽度。 */
+#main { position: relative; }
+#reading-tools, #mark-editor {
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    padding: 0;
+    box-shadow: var(--shadow);
+    overscroll-behavior: contain;
+}
+:is(#reading-tools, #mark-editor)::backdrop { background: #0b211e38; }
+#reading-tools {
+    width: min(428px, 100vw);
+    height: 100dvh;
+    max-height: 100%;
+    max-width: 100%;
+    margin: 0 0 0 auto;
+    border-width: 0 0 0 1px;
+    padding: 0 22px env(safe-area-inset-bottom);
+}
+#reading-tools[open] { display: flex; flex-direction: column; }
+#reading-tools :is(header, footer), #mark-editor :is(header, footer), .study-tabs,
+#book-search, .study-input, #study-list article, #selection-tools, #match-tools {
+    display: flex;
+    align-items: center;
+}
+#reading-tools [hidden], #mark-editor [hidden], #selection-tools[hidden], #match-tools[hidden] { display: none; }
+#reading-tools :is(header, footer), #mark-editor header { justify-content: space-between; }
+#reading-tools header { border-bottom: 1px solid var(--line); }
+.study-tabs { gap: clamp(12px, 4vw, 24px); }
+.study-tabs button {
+    padding: 0 1px;
+    border-radius: 0;
+    min-height: var(--bar);
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    font-weight: 500;
+    font-size: 15px;
+}
+.study-tabs button:hover { background: transparent; color: var(--accent); }
+.study-tabs button[aria-pressed=true] { color: var(--accent); border-color: currentColor; font-weight: 650; }
+.study-controls { padding-top: 20px; }
+.study-input, #note-text {
+    padding: 0 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--paper);
+}
+.study-input { color: var(--muted); flex: 1; gap: 8px; min-width: 0; }
+.study-input:focus-within { border-color: var(--accent); }
+.study-input input {
+    min-width: 0;
+    width: 100%;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    height: 42px;
+    padding: 0;
+    font-size: 16px;
+}
+#book-search { gap: 10px; }
+.study-primary { background: var(--accent); color: var(--on-accent); min-height: 42px; padding-inline: 18px; font-weight: 600; }
+.study-primary:hover { color: var(--on-accent); background: var(--accent); filter: brightness(1.1); }
+#add-bookmark { width: 100%; }
+#study-status { color: var(--muted); font-size: 13px; padding-top: 16px; }
+#study-status:empty { padding: 0; }
+#study-status.error, #editor-error, #remove-mark { color: var(--danger); }
+#study-list {
+    min-height: 0;
+    flex: 1;
+    overflow: auto;
+    overscroll-behavior: contain;
+    margin-inline: -12px;
+    padding-inline: 6px;
+    scrollbar-width: thin;
+}
+#study-list article { align-items: flex-start; padding-block: 6px; border-bottom: 1px solid var(--line); }
+#study-list article:last-child { border: none; }
+.study-edit { color: var(--muted); margin-top: 4px; }
+.study-edit .icon { width: 16px; }
+.study-jump {
+    display: block;
+    white-space: normal;
+    text-align: left;
+    padding: 10px 8px;
+    width: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.study-jump:disabled { opacity: .72; }
+.study-jump span { display: block; }
+.study-chapter {
+    font-size: 13px;
+    color: var(--accent);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.study-excerpt, .study-jump .study-note {
+    margin-top: 7px;
+    line-height: 1.72;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+    white-space: pre-wrap;
+    color: var(--text);
+}
+.study-jump mark { background: var(--tint); color: var(--accent); font-weight: 700; padding: 1px 0; }
+.study-jump[data-color] .study-excerpt { border-left: 3px solid var(--swatch); padding-left: 10px; color: var(--muted); }
+.study-empty {
+    min-height: min(52vh, 350px);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 8px;
+    text-align: center;
+    color: var(--muted);
+}
+.study-empty strong { font-size: 16px; font-weight: 600; color: var(--text); }
+.study-empty div {
+    padding: 15px;
+    border-radius: 50%;
+    background: var(--soft);
+    color: var(--accent);
+    margin-bottom: 8px;
+}
+.study-empty svg { height: 26px; width: 26px; }
+#reading-tools footer { border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); padding-block: 12px; }
+#study-pager button { color: var(--accent); padding: 0 4px; }
+#study-pager .icon { width: 16px; }
+
+#mark-editor { width: min(460px, calc(100vw - 24px)); max-height: 94dvh; border-radius: 18px; padding: 18px 22px 22px; }
+#mark-editor h2 { margin: 0; font-size: 18px; }
+#mark-editor blockquote {
+    overflow-wrap: anywhere;
+    overflow-y: auto;
+    max-height: 22dvh;
+    margin: 14px 0;
+    line-height: 1.7;
+    background: var(--soft);
+    border-radius: 0 8px 8px 0;
+    padding: 10px 12px;
+    border-left: 3px solid var(--swatch, var(--accent));
+}
+#mark-editor fieldset { border: none; padding: 0; margin: 0 0 12px; display: flex; align-items: center; gap: 6px; }
+#mark-editor legend { float: left; line-height: 38px; margin-right: 6px; }
+#mark-editor fieldset label { position: relative; height: 38px; width: 38px; display: grid; place-items: center; }
+#mark-editor input {
+    position: absolute;
+    appearance: none;
+    inset: 0;
+    margin: 0;
+    cursor: pointer;
+    border-radius: 50%;
+    background: radial-gradient(circle, var(--swatch) 52%, transparent 54%);
+}
+#mark-editor input:checked { box-shadow: inset 0 0 0 1px var(--swatch); }
+#mark-editor fieldset .icon { z-index: 1; color: #25382f; pointer-events: none; }
+#mark-editor input:not(:checked) + .icon { visibility: hidden; }
+.note-label { display: block; margin-bottom: 7px; font-weight: 600; }
+#note-text { display: block; padding-block: 10px; width: 100%; font-size: 16px; resize: vertical; min-height: 72px; }
+#mark-editor p { font-size: 13px; color: var(--muted); margin: 10px 0; }
+#mark-editor footer { justify-content: flex-end; margin-top: 18px; gap: 6px; }
+#remove-mark { margin-right: auto; }
+#editor-error { white-space: pre-line; overflow-wrap: anywhere; }
+#selection-tools, #match-tools {
+    position: fixed;
+    z-index: 4;
+    padding: 4px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+    color: var(--accent);
+}
+#selection-tools button { padding: 0 8px; gap: 5px; }
+#selection-tools .icon { width: 17px; }
+#match-tools { left: 50%; transform: translateX(-50%); }
+#match-tools .square, #selection-tools .square { color: var(--muted); }
+body { --mark-yellow: #f1c453; --mark-green: #81c89f; --mark-blue: #90bbfa; --mark-pink: #ee9fae; }
+[data-color=yellow] { --swatch: var(--mark-yellow); }
+[data-color=green] { --swatch: var(--mark-green); }
+[data-color=blue] { --swatch: var(--mark-blue); }
+[data-color=pink] { --swatch: var(--mark-pink); }
+::highlight(reader-yellow) { background-color: #f1c45365; }
+::highlight(reader-green) { background-color: #81c89f70; }
+::highlight(reader-blue) { background-color: #90bbfa70; }
+::highlight(reader-pink) { background-color: #ee9fae70; }
+::highlight(reader-current) { color: var(--on-accent); background-color: var(--accent); }
+.reader-highlights .reader-yellow { background: #f1c45365; }
+.reader-highlights .reader-green { background: #81c89f70; }
+.reader-highlights .reader-blue { background: #90bbfa70; }
+.reader-highlights .reader-pink { background: #ee9fae70; }
+.reader-highlights .reader-current { background: #ff972b88; }
+@media (pointer: coarse) {
+    #selection-tools button, #match-tools button, .study-edit { min-height: 42px; }
+}
+@media (max-width: 910px) {
+    .toolbar span:not(.divider) { display: none; }
+}
+@media (max-width: 700px) {
+    #paragraph-toolbar .strip { flex-wrap: wrap; width: 100%; padding-inline: 8px; position: relative; }
+    #paragraph-toolbar button { padding-inline: 6px; font-size: 13px; }
+    #paragraph-toolbar .divider { width: 100%; height: 0; }
+    #paragraph-toolbar .close { position: absolute; right: 10px; top: 8px; }
+}
+@media (max-width: 460px) {
+    #reading-tools { padding-inline: 16px; border: none; }
+    .study-tabs { gap: 16px; }
+    .study-tabs button { font-size: 14px; }
+    #selection-tools button { font-size: 13px; }
+    #mark-editor { padding: 14px 16px 16px; }
+}
+@media (max-width: 380px) {
+    .toolbar { justify-content: space-between; padding-inline: 8px; }
+    .toolbar .book-title, .toolbar .divider { display: none; }
+    #paragraph-toolbar button { padding-inline: 4px; }
+    #paragraph-toolbar .from-here .icon { display: none; }
+}

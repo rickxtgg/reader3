@@ -39,6 +39,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
 import reading_positions
+import reading_tools
 from book_index_utils import add_book_to_index as shared_add_book_to_index
 from book_index_utils import book_entry_key as _book_seen_key, split_book_entries
 from book_index_utils import clean_path, file_lock, file_version, fit_import_stem, read_book_index, write_json_atomic
@@ -1452,14 +1453,22 @@ async def reading_position_list(device_id: reading_positions.DeviceID, response:
     return list_reading_positions(device_id, cached[1])
 
 
-@app.post("/api/reading-position")
-async def update_reading_position(data: reading_positions.Update):
+def _resolve_reader_book(data):
     directory = _progress_directories(data.book_id, data.directory)[0]
     book_id = _disk_book_id(data.book_id, directory)
     storage_key = _progress_storage_key(book_id, directory)
     book = load_book_cached(book_id, directory, fallback=False) if storage_key == data.progress_key else None
     if not book:
         raise HTTPException(409, "书籍已变更")
+    return storage_key, book, directory
+
+
+reading_tools.install(app, _resolve_reader_book)
+
+
+@app.post("/api/reading-position")
+async def update_reading_position(data: reading_positions.Update):
+    storage_key, book, directory = _resolve_reader_book(data)
     return store_reading_position(data, book, directory, storage_key)
 
 
@@ -1643,6 +1652,7 @@ def render_chapter(request: Request, book: Book, book_id: str, chapter_index: in
 
     return templates.TemplateResponse(request, "reader.html", {
         "handoff": handoff,
+        "reading_tools": True,
         "book": book,
         "current_chapter": current_chapter,
         "chapter_index": chapter_index,

@@ -24,7 +24,7 @@ Reader.chapterIndex = CHAPTER_INDEX;
 Reader.totalChapters = TOTAL_CHAPTERS;
 Reader.currentHref = CURRENT_HREF;
 const restorePosition = RESUME_PARAM === null && !IS_AUTOPLAY_JUMP && !CONTINUE_LISTENING &&
-    !location.hash && urlParams.get('from_start') !== '1';
+    !location.hash && !urlParams.has('locate') && urlParams.get('from_start') !== '1';
 Reader.storageKey = window.ReadingPosition?.watch(mainEl, restorePosition);
 Reader.serverTtsConfig = SERVER_TTS_CONFIG;
 

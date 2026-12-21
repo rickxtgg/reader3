@@ -1,0 +1,78 @@
+<dialog id="reading-tools" class="study-panel" aria-label="搜索、书签与笔记">
+    <header>
+        <div class="study-tabs" role="group" aria-label="阅读工具">
+            <button data-view="search" aria-pressed="true">全文搜索</button>
+            <button data-view="bookmark" aria-pressed="false">书签</button>
+            <button data-view="highlight" aria-pressed="false">划线与笔记</button>
+        </div>
+        <button class="square" aria-label="关闭阅读工具" data-dismiss>{{ icon('close') }}</button>
+    </header>
+    <div class="study-controls">
+        <form id="book-search" role="search">
+            <label class="study-input">{{ icon('find') }}<input type="search" aria-label="搜索本书正文" placeholder="搜索本书正文" maxlength="200" autocomplete="off" required></label>
+            <button class="study-primary" type="submit">搜索</button>
+        </form>
+        <button id="add-bookmark" class="study-primary" hidden>{{ icon('plus') }}在当前位置添加书签</button>
+        <label id="mark-filter" class="study-input" hidden>{{ icon('find') }}<input type="search" aria-label="筛选划线与笔记" placeholder="筛选原文或笔记" autocomplete="off"></label>
+        <div id="study-status" role="status"></div>
+    </div>
+    <div id="study-list" tabindex="-1"></div>
+    <footer id="study-pager" hidden>
+        <button class="prev" aria-label="上一页搜索结果">{{ icon('arrow') }}上一页</button>
+        <span></span>
+        <button aria-label="下一页搜索结果">下一页{{ icon('arrow') }}</button>
+    </footer>
+    <footer id="study-sharing" hidden>书签、划线与笔记保存在电脑上，已配对设备可查看和编辑。</footer>
+</dialog>
+
+<template id="study-row">
+    <article>
+        <button class="study-jump">
+            <span class="study-chapter"></span>
+            <span class="study-excerpt"></span>
+            <span class="study-note" hidden></span>
+        </button>
+        <button class="square study-edit" aria-label="编辑" title="编辑">{{ icon('pen') }}</button>
+    </article>
+</template>
+<template id="study-empty">
+    <div class="study-empty">
+        <div>{{ icon('find') }}{{ icon('bookmark') }}{{ icon('pen') }}</div>
+        <strong></strong><span></span>
+    </div>
+</template>
+
+<dialog id="mark-editor" aria-labelledby="editor-title">
+    <form>
+        <header><h2 id="editor-title">写笔记</h2>
+            <button type="button" class="square" aria-label="关闭编辑" data-dismiss>{{ icon('close') }}</button>
+        </header>
+        <blockquote dir="auto"></blockquote>
+        <fieldset>
+            <legend>划线颜色</legend>
+            {% for value, label in [('yellow','黄色'),('green','绿色'),('blue','蓝色'),('pink','粉色')] %}
+            <label data-color="{{ value }}"><input type="radio" name="color" value="{{ value }}" aria-label="{{ label }}" title="{{ label }}">{{ icon('check') }}</label>
+            {% endfor %}
+        </fieldset>
+        <label class="note-label" for="note-text">笔记</label>
+        <textarea id="note-text" dir="auto" maxlength="5000" placeholder="记下想法，或留空只保存标记" rows="4"></textarea>
+        <p>保存到电脑，已配对设备可查看和编辑。</p>
+        <div id="editor-error" role="alert"></div>
+        <footer>
+            <button type="button" id="remove-mark">删除</button>
+            <button type="button" data-dismiss>取消</button>
+            <button class="study-primary" type="submit">保存</button>
+        </footer>
+    </form>
+</dialog>
+
+<div id="selection-tools" hidden role="group" aria-label="选中文字">
+    <button id="highlight-text">{{ icon('marker') }}划线</button>
+    <button id="annotate-text">{{ icon('pen') }}写笔记</button>
+    <button id="find-text">{{ icon('find') }}搜全书</button>
+    <button class="square" aria-label="收起选区工具" data-dismiss>{{ icon('close') }}</button>
+</div>
+<div id="match-tools" hidden>
+    <button id="return-matches">{{ icon('find') }}<span>返回搜索结果</span></button>
+    <button class="square" aria-label="结束搜索定位" data-dismiss>{{ icon('close') }}</button>
+</div>

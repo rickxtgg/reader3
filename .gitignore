@@ -17,6 +17,9 @@ wheels/
 /config.json.bak
 /reading_positions.json
 /reading_positions.json.lock
+/annotations.json
+/annotations.json.lock
+/.annotations.json.*
 /books_index.json
 /books_index.json.bak
 /trash_index.json
