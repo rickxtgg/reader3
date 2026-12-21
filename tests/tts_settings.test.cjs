@@ -80,6 +80,33 @@ test('first use applies server engine, voice and signed Edge settings before aut
   assert.ok(html.indexOf('loadTTSSettings();') < html.indexOf('checkAutoPlay();'));
 });
 
+test('paired devices keep preload changes local and omit desktop speech settings', async () => {
+  const r = reader({ lan: true, default_engine: 'gptsovits', preload_count: 2 }, {
+    gptsovits: { url: 'http://old.test', ref: 'old.wav', speed: '1.25' },
+    indextts: { url: 'http://old.test', spk: 'old.wav' },
+  });
+  for (const id of Object.keys(r.fields)) {
+    if (/^(gptsovits|indextts)-/.test(id) && !id.endsWith('-settings') && !id.startsWith('gptsovits-speed')) {
+      delete r.fields[id];
+    }
+  }
+  delete r.fields['tts-upload-to-server'];
+  r.settings.load();
+  assert.deepEqual(r.params(), { engine: 'gptsovits', speed_factor: '1.25' });
+  r.fields['tts-engine'].value = 'indextts';
+  assert.deepEqual(r.params(), { engine: 'indextts' });
+  r.fields['tts-engine'].value = 'edge';
+  assert.ok(r.params().voice);
+  assert.equal(r.fields['tts-preload-count'].value, 2);
+  r.fields['tts-preload-count'].value = '3';
+  await r.page.updatePreloadCount();
+  assert.equal(r.saved().preload, 3);
+  assert.deepEqual(r.saved().gptsovits, { speed: '1.25' });
+  assert.deepEqual(r.saved().indextts, {});
+  assert.deepEqual(r.requests, []);
+  assert.deepEqual(r.messages, []);
+});
+
 test('GPT streaming requests its sample rate in WAV and model changes invalidate only that service', () => {
   const r = reader({ default_engine: 'gptsovits' });
   r.settings.load();

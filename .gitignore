@@ -12,6 +12,17 @@ wheels/
 # Custom
 *_data/
 *.epub
+# Local bookshelf, reading history, speech samples and generated audio
+/config.json
+/config.json.bak
+/books_index.json
+/books_index.json.bak
+/trash_index.json
+/trash_index.json.bak
+/trash_index.json.lock
+/trash_books/
+/tts_refs/
+/tts_cache/
 /books_index.json.lock
 /config.json.lock
 .reader3-import.lock

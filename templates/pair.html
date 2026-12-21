@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="same-origin">
+    <title>{{ '局域网共享' if admin else '连接书库' }} · Reader3</title>
+    <link rel="stylesheet" href="/static/css/theme.css">
+    <link rel="stylesheet" href="/static/css/pair.css">
+</head>
+<body>
+    <main class="{{ 'host' if admin else 'guest' }}">
+        <div class="brand">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 2 2 5v15q5-3 10 0 5-3 10 0V5q-5-3-10 1v14"/></svg>
+            Reader3
+        </div>
+        {% if admin %}
+        <h1>连接手机或 iPad</h1>
+        <p>让设备和电脑连入同一局域网，再用相机扫描二维码。</p>
+        <div class="pairing">
+            <img src="{{ qr }}" alt="书库配对二维码" width="196" height="196">
+            <section>
+                <h2>手动连接</h2>
+                <p>在手机或 iPad 浏览器中打开</p>
+                <code>{{ url }}</code>
+                <p>输入 6 位配对码</p>
+                <strong class="pin">{{ pin }}</strong>
+            </section>
+        </div>
+        <p class="expiry">二维码和配对码将在 <span id="countdown" role="timer">{{ remaining }} 秒</span> 后更新</p>
+        <footer>
+            <span>已配对 {{ devices }} 台设备</span>
+            <a href="/">刷新</a>
+            <form method="post" action="/reset"><button>解除所有配对并换码</button></form>
+            <form method="post" action="/stop"><button class="danger">停止共享</button></form>
+        </footer>
+        <script>
+            const countdown = document.getElementById('countdown');
+            const expires = Date.now() + {{ remaining | int }} * 1000;
+            function tick() {
+                const seconds = Math.ceil((expires - Date.now()) / 1000);
+                if (seconds <= 0) {
+                    location.replace('/');
+                    return;
+                }
+                countdown.textContent = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+                setTimeout(tick, 1000);
+            }
+            tick();
+        </script>
+        {% else %}
+        <h1>连接书库</h1>
+        <p>输入电脑上显示的 6 位配对码，或用相机扫描电脑上的二维码。</p>
+        <form method="post" action="/pair" id="pair">
+            <label for="code">配对码</label>
+            <input type="text" name="code" id="code" inputmode="numeric" autocomplete="one-time-code"
+                   pattern="[0-9]{6}" maxlength="6" placeholder="······" required
+                   {% if error %}aria-invalid="true" aria-describedby="error"{% endif %}>
+            {% if error %}<p id="error" role="alert">{{ error }}</p>{% endif %}
+            <button>连接书库</button>
+        </form>
+        <script>
+            if (location.hash) {
+                const token = location.hash.slice(1);
+                history.replaceState(null, '', location.pathname + location.search);
+                if (/^[A-Za-z0-9_-]{20,128}$/.test(token)) {
+                    const field = document.getElementById('code');
+                    field.type = 'hidden';
+                    field.value = token;
+                    document.getElementById('pair').submit();
+                }
+            }
+        </script>
+        {% endif %}
+        <aside>此连接使用未加密的 HTTP，请仅在可信的局域网中使用。</aside>
+    </main>
+</body>
+</html>

@@ -24,7 +24,7 @@
     const selectors = (selectorsCsv || '').split(',').map(s => s.trim()).filter(Boolean);
     const matchesParagraph = (el) => selectors.some(sel => el.matches && el.matches(sel));
     contentArea.addEventListener('click', function(e) {
-      if (e.target.closest('a[href]')) return;
+      if (e.target.closest('a[href]') || !window.getSelection().isCollapsed) return;
       let target = e.target;
       while (target && target !== contentArea) {
         if (matchesParagraph(target)) {
@@ -35,9 +35,7 @@
           }
           const idx = list.findIndex(p => p.node === target);
           if (idx >= 0) {
-            window.selectedParagraphIndex = idx;
-            selectVisuals(idx, 'auto');
-            showToolbar();
+            selectParagraph(idx, 'auto');
           }
           return;
         }
@@ -46,19 +44,13 @@
     });
   }
 
-  function initBlankCloseListener(selectorsCsv) {
+  function initBlankCloseListener() {
     document.addEventListener('click', function(e) {
       const toolbar = document.getElementById('paragraph-toolbar');
       const fab = document.getElementById('paragraph-fab');
       if (!toolbar || toolbar.style.display === 'none') return;
       if (toolbar.contains(e.target) || (fab && fab.contains(e.target))) return;
-      const selectors = (selectorsCsv || '').split(',').map(s => s.trim()).filter(Boolean);
-      const matchesParagraph = (el) => selectors.some(sel => el.matches && el.matches(sel));
-      let target = e.target;
-      while (target && target !== document.body) {
-        if (matchesParagraph(target)) return;
-        target = target.parentElement;
-      }
+      if (e.target.closest('.paragraph-selected')) return;
       hideToolbar();
     });
   }
@@ -73,14 +65,14 @@
     } catch {}
   }
 
-  function selectVisuals(idx, behavior = 'smooth') {
+  function selectParagraph(idx, behavior = 'smooth') {
+    const para = window.ttsParagraphs?.[idx];
+    if (!para) return;
+    window.selectedParagraphIndex = idx;
+    showToolbar();
     try {
       document.querySelectorAll('.paragraph-selected').forEach(el => el.classList.remove('paragraph-selected'));
-      const list = window.ttsParagraphs || [];
-      const para = list[idx];
-      if (!para) return;
       para.node.classList.add('paragraph-selected');
-      window.selectedParagraphIndex = idx;
       para.node.scrollIntoView({ behavior: behavior === 'auto' ? 'auto' : 'smooth', block: 'center' });
     } catch {}
   }
@@ -91,6 +83,7 @@
       if (toolbar) {
         toolbar.style.display = 'flex';
       }
+      document.getElementById('paragraph-fab').setAttribute('aria-expanded', 'true');
       const infoEl = document.getElementById('para-info');
       const list = window.ttsParagraphs || [];
       const idx = (window.selectedParagraphIndex ?? -1);
@@ -108,50 +101,15 @@
     try {
       const toolbar = document.getElementById('paragraph-toolbar');
       if (toolbar) toolbar.style.display = 'none';
+      document.getElementById('paragraph-fab').setAttribute('aria-expanded', 'false');
       document.querySelectorAll('.paragraph-selected').forEach(el => el.classList.remove('paragraph-selected'));
-    } catch {}
-  }
-
-  function selectPrevParagraph() {
-    const list = window.ttsParagraphs || [];
-    if (!list.length) return;
-    const idx = (window.selectedParagraphIndex ?? -1);
-    if (idx > 0) {
-      const next = idx - 1;
-      window.selectedParagraphIndex = next;
-      selectVisuals(next, 'smooth');
-      showToolbar();
-    }
-  }
-
-  function selectNextParagraph() {
-    const list = window.ttsParagraphs || [];
-    if (!list.length) return;
-    const idx = (window.selectedParagraphIndex ?? -1);
-    if (idx < list.length - 1) {
-      const next = idx + 1;
-      window.selectedParagraphIndex = next;
-      selectVisuals(next, 'smooth');
-      showToolbar();
-    }
-  }
-
-  function togglePanel() {
-    try {
-      const panel = document.getElementById('tts-panel');
-      if (!panel) return;
-      const visible = panel.classList.contains('visible');
-      if (visible) panel.classList.remove('visible'); else panel.classList.add('visible');
     } catch {}
   }
 
   async function startHere() {
     const idx = (window.selectedParagraphIndex ?? -1);
     if (!window.ttsParagraphs?.[idx]) return;
-    try {
-      const panel = document.getElementById('tts-panel');
-      if (panel && !panel.classList.contains('visible')) panel.classList.add('visible');
-    } catch {}
+    if (!document.getElementById('tts-panel')?.classList?.contains('visible')) window.toggleTTSPanel?.();
     try { if (typeof window.hideParagraphToolbar === 'function') window.hideParagraphToolbar(); } catch {}
     try { if (typeof window.ttsPlay === 'function') await window.ttsPlay(true, idx); } catch {}
   }
@@ -162,34 +120,38 @@
     if (!await window.saveProgressToServer(window.Reader.chapterIndex, idx, true)) return;
     if (window.selectedParagraphIndex !== idx || document.getElementById('paragraph-toolbar')?.style.display === 'none') return;
     try { if (typeof window.updateTTSStatus === 'function') window.updateTTSStatus('进度已保存到第 ' + (idx + 1) + ' 段'); } catch {}
-    try { alert('✅ 进度已保存到第 ' + (idx + 1) + ' 段'); } catch {}
+    window.showMessage?.('success', '进度已保存到第 ' + (idx + 1) + ' 段');
   }
 
-  function copySelectedText() {
+  async function copySelectedText() {
     const idx = (window.selectedParagraphIndex ?? -1);
     if (idx < 0) return;
     const list = window.ttsParagraphs || [];
     const para = list[idx];
     if (!para) return;
     const text = para.text || '';
-    try { navigator.clipboard.writeText(text).then(() => { try { alert('✅ 已复制到剪贴板'); } catch {} }); return; } catch {}
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    document.body.appendChild(textarea);
-    textarea.select();
-    try { document.execCommand('copy'); } catch {}
-    document.body.removeChild(textarea);
-    try { alert('✅ 已复制到剪贴板'); } catch {}
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      document.body.appendChild(textarea);
+      textarea.select();
+      try { copied = document.execCommand('copy'); } catch {}
+      textarea.remove();
+    }
+    window.showMessage(copied ? 'success' : 'warn', copied ? '段落已复制' : '复制失败，请手动选择文字');
   }
 
   window.UI = {
-    togglePanel,
     highlight,
-    selectVisuals,
+    selectParagraph,
     showToolbar,
     hideToolbar,
-    selectPrevParagraph,
-    selectNextParagraph,
+    selectPrevParagraph: () => selectParagraph(window.selectedParagraphIndex - 1),
+    selectNextParagraph: () => selectParagraph(window.selectedParagraphIndex + 1),
     initImageRewrite,
     initParagraphSelection,
     initBlankCloseListener,

@@ -109,6 +109,42 @@ test('playback waits for weight selection and reuses complete streaming cache en
   await page.ttsStop();
 });
 
+test('paired playback unlocks audio in the tap handler, including when changing paragraphs', async () => {
+  const page = reader();
+  page.Reader = { serverTtsConfig: { lan: true } };
+  page.startFetchWorker = page.startPlaybackWorker = () => null;
+  const calls = [];
+  page.webkitAudioContext = class {
+    state = 'suspended';
+    async resume() { calls.push('resume'); this.state = 'running'; }
+    async close() { calls.push('close'); }
+  };
+  const first = page.ttsPlay(true, 0);
+  assert.deepEqual(calls, ['resume']);
+  await first;
+  const jump = page.ttsPlay(true, 1);
+  assert.deepEqual(calls, ['resume', 'close', 'resume']);
+  await jump;
+  assert.equal(page.evaluate('globalAudioContext.state'), 'running');
+  await page.ttsStop();
+});
+
+test('paired playback checks local preloads and synthesizes without using the desktop cache', async () => {
+  const page = reader();
+  page.Reader = { serverTtsConfig: { lan: true } };
+  page.evaluate('ttsIsPlaying = true');
+  const audio = new Blob(['test']);
+  page.getTTSParams = () => 'engine=edge';
+  page.TTS.getPreloadBlobByText = async text => text === 'one' && audio;
+  page.TTS.fetchAudioViaWorker = async index => {
+    assert.equal(index, 1);
+    return audio;
+  };
+  assert.equal(await page.fetchAudioForIndex(0), audio);
+  assert.equal(await page.fetchAudioForIndex(1), audio);
+  await page.ttsStop();
+});
+
 test('stop cancels a manual jump that is still closing the paused audio context', async () => {
   const page = reader();
   page.startFetchWorker = page.startPlaybackWorker = () => null;

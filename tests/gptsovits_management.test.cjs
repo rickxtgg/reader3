@@ -56,7 +56,7 @@ test('only the latest model directory can populate the list, and invalid roots a
 test('different model folders with the same name do not reuse the previous path', async () => {
   const page = reader();
   const folders = ['/a/voices', '/b/voices'];
-  page.prompt = () => folders.shift();
+  page.Dialogs = { prompt: () => folders.shift() };
   page.showDirectoryPicker = async () => ({
     name: 'voices',
     isSameEntry: async () => false,
@@ -65,6 +65,32 @@ test('different model folders with the same name do not reuse the previous path'
   await page.browseModelPath('gpt');
   await page.browseModelPath('gpt');
   assert.equal(page.control('gptsovits-gpt-path').value, '/b/voices/model.ckpt');
+});
+
+test('the model picker offers only eligible files and cancellation keeps the previous selection', async () => {
+  const page = reader();
+  const field = page.control('gptsovits-sovits-path');
+  field.value = 'earlier.pth';
+  page.showDirectoryPicker = async () => ({
+    name: 'voices',
+    async *values() {
+      yield { kind: 'file', name: 'first.pth' };
+      yield { kind: 'file', name: 'ignore.ckpt' };
+      yield { kind: 'file', name: 'second.PTH' };
+    },
+  });
+  let selected = null;
+  const dialogs = [];
+  page.Dialogs = { prompt: async options => {
+    dialogs.push(options);
+    return options.choices ? selected : '/models';
+  }};
+  await page.browseModelPath('sovits');
+  assert.equal(field.value, 'earlier.pth');
+  assert.deepEqual(Array.from(dialogs[1].choices), ['first.pth', 'second.PTH']);
+  selected = 'second.PTH';
+  await page.browseModelPath('sovits');
+  assert.equal(field.value, '/models/second.PTH');
 });
 
 test('changing weights waits for playback to stop, ignores double clicks and updates cache only on success', async () => {

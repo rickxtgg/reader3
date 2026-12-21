@@ -70,23 +70,40 @@ test('same-document fragments and external links retain browser click and histor
   assert.ok(links.every(link => !link.click));
 });
 
-for (const externalUI of [false, true]) {
-  test('a nested footnote click skips paragraph selection (' + (externalUI ? 'ui.js' : 'inline') + ')', () => {
+for (const selection of ['footnote', 'text selection']) {
+  test(selection + ' skips the paragraph toolbar, an ordinary click opens it', () => {
     const area = { addEventListener(type, fn) { this[type] = fn; } };
-    const paragraph = { matches: s => s === 'p', closest: () => null, parentElement: area };
+    const paragraph = {
+      matches: s => s === 'p', closest: () => null, parentElement: area,
+      classList: { add() {} }, scrollIntoView() {},
+    };
+    const toolbar = { style: { display: 'none' } };
+    const info = {};
+    const controls = {
+      'paragraph-toolbar': toolbar, 'para-info': info,
+      'paragraph-fab': { setAttribute(name, value) { this[name] = value; } },
+    };
     const page = {
-      document: { querySelector: () => area, querySelectorAll: () => [], getElementById: () => null },
+      document: { querySelector: () => area, querySelectorAll: () => [], getElementById: id => controls[id] },
       ttsParagraphs: [{ node: paragraph }], selectedParagraphIndex: -1,
-      updateSelectionVisuals() {}, showParagraphToolbar() {},
+      getSelection: () => ({ isCollapsed: selection !== 'text selection' }),
     };
     page.window = page;
-    vm.createContext(page);
-    if (externalUI) vm.runInContext(readFileSync(path.join(__dirname, '../static/js/ui.js'), 'utf8'), page);
-    vm.runInContext(section('function initParagraphSelection()', '// 仿真翻页效果') + '\ninitParagraphSelection();', page);
+    vm.runInNewContext(readFileSync(path.join(__dirname, '../static/js/ui.js'), 'utf8'), page);
+    page.UI.initParagraphSelection('p');
     const link = { parentElement: paragraph };
-    area.click({ target: { closest: s => s === 'a[href]' ? link : null, parentElement: link } });
+    const nested = { closest: s => s === 'a[href]' ? link : null, parentElement: link };
+    area.click({ target: selection === 'footnote' ? nested : paragraph });
     assert.equal(page.selectedParagraphIndex, -1);
+    assert.equal(toolbar.style.display, 'none');
+    page.getSelection = () => ({ isCollapsed: true });
     area.click({ target: paragraph });
     assert.equal(page.selectedParagraphIndex, 0);
+    assert.equal(info.textContent, '第 1/1 段');
+    assert.equal(toolbar.style.display, 'flex');
+    assert.equal(controls['paragraph-fab']['aria-expanded'], 'true');
+    page.UI.hideToolbar();
+    assert.equal(toolbar.style.display, 'none');
+    assert.equal(controls['paragraph-fab']['aria-expanded'], 'false');
   });
 }

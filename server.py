@@ -1518,9 +1518,16 @@ async def read_chapter(
     resolved_dir = get_book_base_dir(book_id, book_dir, fallback=not bool(book_dir)) or ""
     book_id = _disk_book_id(book_id, resolved_dir)
     book = load_book_cached(book_id, resolved_dir, fallback=False)
-    dir_q = ("?dir=" + quote(resolved_dir, safe="")) if resolved_dir else ""
     if not book:
         raise HTTPException(status_code=404, detail="书籍未找到")
+    return render_chapter(request, book, book_id, chapter_index, resolved_dir,
+                          _progress_storage_key(book_id, resolved_dir), tts_config)
+
+
+def render_chapter(request: Request, book: Book, book_id: str, chapter_index: int,
+                   public_dir: str, progress_key: str, tts_config: dict, *, lan: bool = False):
+    """两种入口共用排版。局域网只传目录代号和可公开的朗读选项。"""
+    dir_q = ("?dir=" + quote(public_dir, safe="")) if public_dir else ""
 
     if chapter_index < 0 or chapter_index >= len(book.spine):
         raise HTTPException(status_code=404, detail="章节未找到")
@@ -1536,8 +1543,9 @@ async def read_chapter(
         "current_chapter": current_chapter,
         "chapter_index": chapter_index,
         "book_id": book_id,
-        "book_dir": resolved_dir,
-        "progress_key": _progress_storage_key(book_id, resolved_dir),
+        "book_dir": public_dir,
+        "progress_key": progress_key,
+        "lan": lan,
         "dir_q": dir_q,
         "prev_idx": prev_idx,
         "next_idx": next_idx,

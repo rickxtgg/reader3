@@ -1,0 +1,30 @@
+body, .theme-light {
+    --paper: #fdfcf8;
+    --surface: #fffefa;
+    --text: #282f2d;
+    --accent: #216959;
+    --on-accent: white;
+    --danger: #b03939;
+}
+.theme-eye-care { --paper: #f5eedf; --surface: #fbf6ea; --text: #40382b; --accent: #885726; }
+.theme-dark {
+    color-scheme: dark;
+    --paper: #1c201f;
+    --surface: #252a29;
+    --text: #e0e5df;
+    --accent: #8dd7bd;
+    --on-accent: #15352d;
+    --danger: #ff9f97;
+}
+.theme-cute { --paper: #fff1f5; --surface: #fff9fa; --text: #523c47; --accent: #a33e64; }
+.theme-fresh { --paper: #ebf7ef; --surface: #f5fcf7; --text: #2b493c; --accent: #2a7051; }
+.theme-lavender { --paper: #f5f0ff; --surface: #faf8ff; --text: #443854; --accent: #7353a9; }
+
+* { box-sizing: border-box; }
+body {
+    --line: color-mix(in srgb, var(--text) 13%, var(--surface));
+    --muted: color-mix(in srgb, var(--text) 68%, var(--paper));
+    --soft: color-mix(in srgb, var(--accent) 7%, var(--surface));
+    --tint: color-mix(in srgb, var(--accent) 13%, var(--surface));
+    --shadow: 0 12px 40px #0c24181a, 0 2px 8px #0c24180a;
+}

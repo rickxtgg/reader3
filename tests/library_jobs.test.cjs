@@ -27,7 +27,7 @@ function shelf(revision, checked, directory = 'a') {
   };
 }
 
-async function library(jobs = [], revision = 0) {
+async function library(jobs = [], revision = 0, lan = false) {
   const fields = new Map();
   const timers = [];
   function cards(checked) {
@@ -44,7 +44,7 @@ async function library(jobs = [], revision = 0) {
   const app = {
     messages: [], jobReads: 0, cardReads: 0, resumes: 0, reloads: 0, retries: 0,
     snapshot: { jobs, library_revision: revision },
-    FormData: MapForm, location: { reload() { app.reloads++; } }, confirm: () => true,
+    FormData: MapForm, location: { reload() { app.reloads++; } }, Dialogs: { confirm: () => true },
     addEventListener(event, fn) { app[event] = fn; },
     clearInterval() { app.tick = null; },
     setTimeout(fn) { timers.push(fn); },
@@ -59,6 +59,7 @@ async function library(jobs = [], revision = 0) {
     document: {
       querySelectorAll: () => [], createElement: element,
       getElementById(id) {
+        if (lan && ['import-files', 'import-dir', 'job-list', 'trash-section'].includes(id)) return null;
         if (!fields.has(id)) fields.set(id, element(id));
         return fields.get(id);
       },
@@ -93,7 +94,7 @@ async function library(jobs = [], revision = 0) {
   app.get = app.document.getElementById;
   fields.set('book-cards', cards(true));
   fields.set('dir-list', directories());
-  fields.set('trash-section', { style: { display: 'none' } });
+  fields.set('trash-section', { open: false });
   vm.runInNewContext(script, app);
   app.showMessage = (...args) => app.messages.push(args);
   await settle();
@@ -107,6 +108,16 @@ class MapForm extends Map {
   }
   getAll(key) { return this.get(key) || []; }
 }
+
+test('the paired shelf skips job polling even when restored from browser history', async () => {
+  const app = await library([], 0, true);
+  assert.equal(app.jobReads, 0);
+  assert.equal(app.tick, undefined);
+  app.pagehide();
+  app.pageshow({ persisted: true });
+  assert.equal(app.jobReads, 0);
+  assert.equal(app.tick, null);
+});
 
 test('a fast upload refreshes the shelf once without losing selections, errors or resume links', async () => {
   const app = await library();
@@ -262,6 +273,16 @@ test('removing a directory preserves an upload, unsaved form values and the acti
   assert.equal(app.reloads, 0);
   assert.equal(app.cardReads, 1);
   assert.equal(app.get('cfg-cache-max').value, '42');
+});
+
+test('cancelling directory removal leaves the shelf and its selections untouched', async () => {
+  const app = await library();
+  app.Dialogs.confirm = async () => false;
+  await app.removeDirectory('old');
+  await settle();
+  assert.equal(app.messages.length, 0);
+  assert.equal(app.cardReads, 0);
+  assert.equal(app.get('book-cards').box.checked, true);
 });
 
 test('advanced settings submit changed fields only and never truncate the import retention limit', async () => {

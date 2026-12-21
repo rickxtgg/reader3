@@ -4,336 +4,230 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>我的书库</title>
-    <style>
-        body { 
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; 
-            background: #f4f4f9; 
-            margin: 0; 
-            padding: clamp(16px, 2.5vw, 40px); 
-        }
-        .container { width: 100%; max-width: none; margin: 0 auto; }
-        h1 { color: #333; border-bottom: 2px solid #ddd; padding-bottom: 10px; }
-        
-        /* 目录管理 */
-        .dir-section {
-            background: #fff;
-            padding: 20px;
-            border-radius: 8px;
-            margin-bottom: 30px;
-            box-shadow: 0 2px 5px rgba(0,0,0,0.1);
-        }
-        .dir-section h3 {
-            margin-top: 0;
-            color: #555;
-            font-size: 1em;
-        }
-        .dir-list {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px;
-            margin-bottom: 15px;
-        }
-        .dir-tag {
-            background: #e9ecef;
-            padding: 6px 12px;
-            border-radius: 20px;
-            font-size: 0.85em;
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-        .dir-tag .remove {
-            cursor: pointer;
-            color: #999;
-            font-weight: bold;
-        }
-        .dir-tag .remove:hover { color: #e74c3c; }
-        .add-dir-form {
-            display: flex;
-            gap: 10px;
-        }
-        .add-dir-form input {
-            flex: 1;
-            padding: 8px 12px;
-            border: 1px solid #ddd;
-            border-radius: 4px;
-            font-size: 0.95em;
-        }
-        .add-dir-form button {
-            padding: 8px 20px;
-            background: #3498db;
-            color: white;
-            border: none;
-            border-radius: 4px;
-            cursor: pointer;
-        }
-        .add-dir-form button:hover { background: #2980b9; }
-        
-        /* 书籍网格 */
-        .book-grid { 
-            display: grid; 
-            grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); 
-            gap: 20px; 
-            margin-top: 20px;
-            align-items: start;
-        }
-        .book-card { 
-            background: white; 
-            padding: 20px; 
-            border-radius: 8px; 
-            box-shadow: 0 2px 5px rgba(0,0,0,0.1); 
-            transition: transform 0.2s, box-shadow 0.2s; 
-        }
-        .book-cover {
-            display: block;
-            width: 100%;
-            aspect-ratio: 2 / 3;
-            height: auto;
-            object-fit: cover;
-            object-position: center;
-            border-radius: 6px;
-            margin-bottom: 12px;
-            background: #f0f0f0;
-        }
-        .progress-wrap { margin: 8px 0 12px; }
-        .progress-track { width: 100%; height: 6px; background: #eee; border-radius: 3px; overflow: hidden; }
-        .progress-fill { height: 100%; background: #3498db; }
-        .progress-text { color: #666; font-size: 0.85em; margin-top: 6px; }
-        .progress-detail { color: #777; font-size: 0.85em; margin-top: 4px; }
-        .jobs-section { background:#fff; padding:12px; border-radius:8px; margin-top:12px; box-shadow:0 2px 5px rgba(0,0,0,0.05); }
-        .job-list { display:flex; flex-direction:column; gap:6px; margin-top:6px; }
-        .job-item { font-size:0.85em; color:#555; padding:6px 8px; background:#f7f7f7; border-radius:4px; }
-        .job-item .status { font-weight:bold; margin-right:6px; }
-        .book-card:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-        }
-        .book-title { 
-            font-size: 1.1em; 
-            font-weight: bold; 
-            color: #2c3e50; 
-            margin-bottom: 8px;
-            line-height: 1.4;
-        }
-        .book-meta { 
-            color: #666; 
-            font-size: 0.9em; 
-            margin-bottom: 12px;
-            line-height: 1.5;
-        }
-        .book-location {
-            color: #999;
-            font-size: 0.8em;
-            margin-bottom: 12px;
-            padding: 4px 8px;
-            background: #f5f5f5;
-            border-radius: 4px;
-            word-break: break-all;
-        }
-        .btn { 
-            display: inline-block; 
-            background: #3498db; 
-            color: white; 
-            text-decoration: none; 
-            padding: 8px 16px; 
-            border-radius: 4px; 
-            font-size: 0.9em; 
-            transition: background 0.2s;
-        }
-        .btn:hover { background: #2980b9; }
-        .resume-link { margin-left: 12px; color: #246e9f; font-size: 0.9em; }
-        
-        .empty-msg {
-            text-align: center;
-            color: #666;
-            padding: 40px;
-            background: #fff;
-            border-radius: 8px;
-        }
-        .empty-msg code {
-            background: #f0f0f0;
-            padding: 2px 6px;
-            border-radius: 3px;
-        }
-        
-        .refresh-hint {
-            color: #999;
-            font-size: 0.85em;
-            margin-top: 10px;
-        }
-        #message-container {
-            position: fixed;
-            top: 20px;
-            right: 20px;
-            display: flex;
-            flex-direction: column;
-            gap: 8px;
-            z-index: 2000;
-        }
-        .message-item {
-            min-width: 220px;
-            max-width: 360px;
-            background: rgba(0, 0, 0, 0.85);
-            color: #fff;
-            padding: 8px 12px;
-            border-radius: 4px;
-            font-size: 0.85em;
-            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
-            transition: opacity 0.25s ease, transform 0.25s ease;
-        }
-        .message-item.info { background: rgba(52, 152, 219, 0.95); }
-        .message-item.success { background: rgba(39, 174, 96, 0.95); }
-        .message-item.warn { background: rgba(241, 196, 15, 0.95); color: #333; }
-        .message-item.error { background: rgba(231, 76, 60, 0.95); }
-    </style>
+    <link rel="stylesheet" href="/static/css/theme.css">
+    <link rel="stylesheet" href="/static/css/library.css">
+    <link rel="stylesheet" href="/static/css/dialogs.css">
 </head>
 <body>
-    <div id="message-container"></div>
-    <div class="container">
-        <h1>📚 书库</h1>
-
-        <!-- 目录管理 -->
-        <div class="dir-section">
-            <h3>📁 书籍目录</h3>
-            <label style="display:flex; align-items:center; gap:8px; margin:8px 0 12px; color:#555; font-size:0.9em;">
-                <input type="checkbox" id="keep-index">
-                仅从目录标签移除（保留索引中的书籍）
-            </label>
-            <div class="dir-list" id="dir-list">
-                {% for dir in directories_config %}
-                <div class="dir-tag">
-                    <span>{{ dir }}</span>
-                    {% if dir != '.' %}
-                    <span class="remove" data-path="{{ dir }}" onclick="removeDirectory(this.getAttribute('data-path'))" title="移除">×</span>
-                    {% endif %}
-                </div>
-                {% endfor %}
-            </div>
-            <div class="jobs-section">
-                <div style="color:#555; font-size:0.9em;">📥 导入任务进度</div>
-                <div id="job-warning" role="status" style="color:#b44; font-size:0.85em;"></div>
-                <div id="job-list" class="job-list"></div>
-            </div>
-            <div class="add-dir-form">
-                <button onclick="openImportFilePicker()" style="background:#2ecc71">导入书籍（选择文件）</button>
-                <button onclick="openImportDirPicker()" style="background:#2ecc71">导入目录（选择文件夹）</button>
-                <button onclick="scanConfigImport()" style="background:#8e44ad">自动扫描书籍</button>
-                <label style="display:flex; align-items:center; gap:6px; color:#555; font-size:0.9em;">
-                    <input type="checkbox" id="sanitize-name">
-                    名称预处理（去除符号，仅保留中英文与数字）
-                </label>
-                <input type="file" id="import-files" accept=".epub,.mobi,.azw3,.fb2,.txt,.pdf" multiple style="display:none">
-                <input type="file" id="import-dir" accept=".epub,.mobi,.azw3,.fb2,.txt,.pdf" multiple webkitdirectory style="display:none">
-            </div>
-            <p class="refresh-hint">选择文件夹会上传其中支持的电子书。“自动扫描书籍”会检查已配置目录中的 *_data 书籍文件夹。</p>
+    {% macro icon(name) -%}
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#icon-{{ name }}"/></svg>
+    {%- endmacro %}
+    <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+        <defs>
+            <path id="icon-book" d="M12 6Q7 2 2 5v15q5-3 10 0 5-3 10 0V5q-5-3-10 1v14"/>
+            <g id="icon-search"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></g>
+            <path id="icon-archive" d="M3 4h18v5H3zM5 9v11h14V9m-9 4h4"/>
+            <g id="icon-settings"><path d="m10 2-.6 2.2-2.2 1.3-2.2-.6-2 3.6L4.6 10v4L3 15.5l2 3.6 2.2-.6 2.2 1.3L10 22h4l.6-2.2 2.2-1.3 2.2.6 2-3.6-1.6-1.5v-4L21 8.5l-2-3.6-2.2.6-2.2-1.3L14 2z"/><circle cx="12" cy="12" r="3.3"/></g>
+            <path id="icon-plus" d="M12 4v16M4 12h16"/>
+            <path id="icon-arrow" d="M4 12h15m-6-6 6 6-6 6"/>
+            <path id="icon-close" d="m6 6 12 12M6 18 18 6"/>
+            <path id="icon-mark" d="M6 3h12v18l-6-4-6 4z"/>
+            <path id="icon-select" d="M20 12v8H4V4h12M9 11l3 3 9-9"/>
+            <path id="icon-grid" d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/>
+            <path id="icon-list" d="M4 6h1M4 12h1M4 18h1M10 6h10M10 12h10M10 18h10"/>
+            <path id="icon-folder" d="M3 5h7l2 2h9v12H3z"/>
+            <path id="icon-file" d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h6M9 16h4"/>
+            <path id="icon-scan" d="M3 8V4h5m8 0h5v4M3 16v4h5m8 0h5v-4M2 12h20"/>
+            <path id="icon-audio" d="M3 15v-3a9 9 0 0 1 18 0v3M3 14q0-1 1-1h3v7H5q-2 0-2-2zM21 14q0-1-1-1h-3v7h2q2 0 2-2z"/>
+            <path id="icon-more" stroke-width="3" d="M5 12h.1M12 12h.1M19 12h.1"/>
+        </defs>
+    </svg>
+    <div id="message-container" role="status"></div>
+    <header class="topbar">
+        <div class="wrap">
+            <a class="brand" href="/">{{ icon('book') }}Reader3</a>
+            <label class="search">{{ icon('search') }}<input id="search" type="search" aria-label="搜索书名或作者" placeholder="搜索书名或作者"></label>
+            {% if lan %}
+            <form method="post" action="/logout"><button type="submit">退出配对</button></form>
+            {% else %}
+            <button onclick="toggleTrash()" title="备份区" aria-label="备份区">{{ icon('archive') }}<span>备份区</span></button>
+            <button onclick="toggleAdvancedSettings()" title="书库设置" aria-label="书库设置">{{ icon('settings') }}<span>设置</span></button>
+            <button class="primary" data-panel="import-panel">{{ icon('plus') }}导入书籍<i id="job-dot" hidden></i></button>
+            {% endif %}
         </div>
+    </header>
 
-        <div id="book-cards" data-library-revision="{{ library_revision }}">
-        {% if not books %}
-            <div class="empty-msg">
-                <p>📖 暂无书籍</p>
-                <p>请先运行 <code>uv run reader3.py your_book.epub</code> 处理 EPUB 文件</p>
-                <p>或添加包含已处理书籍的目录</p>
+    <main class="wrap">
+        <section id="recent" aria-label="最近阅读" hidden>
+            <div class="recent-cover"></div>
+            <div class="recent-text">
+                <div class="eyebrow">{{ icon('mark') }}最近阅读</div>
+                <h2></h2>
+                <div class="recent-meta"><span></span><div class="progress-track"><div class="progress-fill"></div></div></div>
+                <a class="primary" id="continue-link">继续阅读 {{ icon('arrow') }}</a>
             </div>
+        </section>
+        <div class="collection-header">
+            <h1>我的书库</h1>
+            <span id="book-count" role="status">{{ books|length }} 本</span>
+            {% if not lan %}
+            <button id="manage" aria-pressed="false">{{ icon('select') }}<span>批量管理</span></button>
+            {% endif %}
+            <div class="view-switch" role="group" aria-label="书架布局">
+                <button data-view="grid" aria-label="网格视图" title="网格视图" aria-pressed="true">{{ icon('grid') }}</button>
+                <button data-view="list" aria-label="列表视图" title="列表视图" aria-pressed="false">{{ icon('list') }}</button>
+            </div>
+        </div>
+        {% if not lan %}
+        <div id="batch" hidden>
+            <label><input type="checkbox" id="select-all">全选</label>
+            <span id="selection-count" role="status"></span>
+            <button id="move-selected" onclick="deleteSelected()" disabled>{{ icon('archive') }}移入备份区</button>
+        </div>
         {% endif %}
 
-        <div class="book-grid"> 
-            {% for book in books %}
-            <div class="book-card">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                    <label style="display:flex; align-items:center; gap:6px; color:#555; font-size:0.9em;">
-                        <input type="checkbox" class="book-select" data-id="{{ book.id }}" data-dir="{{ book.location }}"
+        <div id="book-cards" data-library-revision="{{ library_revision }}">
+            {% if not books %}
+            <div class="empty-msg">
+                {{ icon('book') }}
+                <h2>书库还是空的</h2>
+                {% if lan %}
+                <p>请在电脑上导入书籍，然后刷新此页。</p>
+                {% else %}
+                <p>从本地选择电子书，或扫描已配置的书籍目录。</p>
+                <button class="primary" data-panel="import-panel">{{ icon('plus') }}导入书籍</button>
+                {% endif %}
+            </div>
+            {% endif %}
+            <div class="book-grid">
+                {% for book in books %}
+                <article class="book-card">
+                    {% if not lan %}
+                    <label class="select-book">
+                        <input type="checkbox" class="book-select" aria-label="选择 {{ book.title }}" data-id="{{ book.id }}" data-dir="{{ book.location }}"
                                data-progress-key="{{ book.progress_key }}" data-revision="{{ book.revision }}">
-                        选择
                     </label>
-                    {% if book.progress_detail %}
-                    <span style="color:#888; font-size:0.85em;">章节：{{ book.progress_detail.chapter_title }}</span>
                     {% endif %}
-                </div>
-                {% if book.cover %}
-                <img src="/read/{{ book.id|urlencode }}/images/{{ book.cover|urlencode }}?dir={{ book.location|urlencode }}" alt="封面" class="book-cover">
-                {% endif %}
-                <div class="book-title">{{ book.title }}</div>
-                <div class="book-meta">
-                    {% if book.author %}👤 {{ book.author }}<br>{% endif %}
-                    📄 {{ book.chapters }} 节
-                </div>
-                {% if book.progress_percent is not none %}
-                <div class="progress-wrap">
-                    <div class="progress-track">
-                        <div class="progress-fill" data-progress="{{ book.progress_percent }}"></div>
+                    <div class="cover">
+                        <span class="cover-fallback">{{ icon('book') }}<span>{{ book.title }}</span></span>
+                        {% if book.cover %}
+                        <img src="/read/{{ book.id|urlencode }}/images/{{ book.cover|urlencode }}?dir={{ book.location|urlencode }}" alt="" class="book-cover" loading="lazy" onerror="this.remove()">
+                        {% endif %}
                     </div>
-                    <div class="progress-text">
-                        上次朗读：第 {{ (book.progress.chapter_index or 0) + 1 }} / {{ book.chapters }} 节（{{ book.progress_percent }}%）
+                    <div class="book-copy">
+                        <h2 class="book-title" title="{{ book.title }}">{{ book.title }}</h2>
+                        <p class="author" title="{{ book.author }}">{{ book.author or '佚名' }}</p>
+                        <div class="book-meta">{{ book.chapters }} 节
+                            {% if book.progress_percent is not none %}
+                            <span class="audio-meta">{{ icon('audio') }}朗读 {{ book.progress_percent }}%</span>
+                            {% endif %}
+                        </div>
+                        <div class="book-actions">
+                            <a href="/read/{{ book.id|urlencode }}?dir={{ book.location|urlencode }}&amp;from_start=1" class="btn">开始阅读 {{ icon('arrow') }}</a>
+                            <a href="/read/{{ book.id|urlencode }}?dir={{ book.location|urlencode }}" class="resume-link" hidden
+                               data-progress-key="{{ book.progress_key }}" data-book-id="{{ book.id }}"
+                               data-legacy-progress="{{ '1' if book.legacy_progress else '0' }}"
+                               data-chapters="{{ book.chapters }}">继续阅读 {{ icon('arrow') }}</a>
+                            <button class="details" aria-label="查看详情 {{ book.title }}" title="书籍详情">{{ icon('more') }}</button>
+                        </div>
                     </div>
-                    {% if book.progress_detail %}
-                    <div class="progress-detail">当前章节：{{ book.progress_detail.chapter_title }}</div>
-                    <div class="progress-detail">字数：{{ book.progress_detail.read_words }} / {{ book.progress_detail.total_words }}</div>
-                    {% endif %}
-                </div>
-                {% endif %}
-                {% if book.location and book.location != '.' %}
-                <div class="book-location">📁 {{ book.location }}</div>
-                {% endif %}
-                <a href="/read/{{ book.id|urlencode }}?dir={{ book.location|urlencode }}&amp;from_start=1" class="btn">开始阅读</a>
-                <a href="/read/{{ book.id|urlencode }}?dir={{ book.location|urlencode }}" class="resume-link" hidden
-                   data-progress-key="{{ book.progress_key }}" data-book-id="{{ book.id }}"
-                   data-legacy-progress="{{ '1' if book.legacy_progress else '0' }}"
-                   data-chapters="{{ book.chapters }}">继续阅读</a>
-            </div>
-            {% endfor %}
-        </div>
-        </div>
-        <div style="display:flex; align-items:center; gap:10px; margin-top:16px;">
-            <button onclick="deleteSelected()" style="background:#e67e22; color:#fff; border:none; padding:8px 12px; border-radius:4px; cursor:pointer;">删除所选（移入备份区）</button>
-            <button onclick="toggleTrash()" style="background:#34495e; color:#fff; border:none; padding:8px 12px; border-radius:4px; cursor:pointer;">打开/关闭备份区</button>
-        </div>
-        <div class="jobs-section" style="margin-top:12px;">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
-                <div style="color:#555; font-size:0.9em;">⚙️ 高级设置</div>
-                <button onclick="toggleAdvancedSettings()" style="background:#3498db; color:#fff; border:none; padding:4px 10px; border-radius:4px; cursor:pointer; font-size:0.85em;">展开/收起</button>
-            </div>
-            <div id="advanced-settings" style="margin-top:10px; display:none; font-size:0.9em; color:#444;">
-                <div style="display:flex; flex-wrap:wrap; gap:12px;">
-                    <label style="display:flex; flex-direction:column; gap:4px;">
-                        <span>朗读进度写盘间隔 (秒)</span>
-                        <input type="number" step="0.1" min="0" id="cfg-reading-interval" style="padding:4px 8px; border:1px solid #ddd; border-radius:4px; width:140px;">
-                    </label>
-                    <label style="display:flex; flex-direction:column; gap:4px;">
-                        <span>已结束的导入任务保留条数（0 不限）</span>
-                        <input type="number" step="1" min="0" id="cfg-import-max" style="padding:4px 8px; border:1px solid #ddd; border-radius:4px; width:140px;">
-                    </label>
-                    <label style="display:flex; flex-direction:column; gap:4px;">
-                        <span>书籍缓存最大数量</span>
-                        <input type="number" step="1" min="0" id="cfg-cache-max" style="padding:4px 8px; border:1px solid #ddd; border-radius:4px; width:140px;">
-                    </label>
-                </div>
-                <div style="margin-top:10px; display:flex; align-items:center; gap:10px;">
-                    <button id="save-advanced" onclick="saveAdvancedSettings()" style="background:#27ae60; color:#fff; border:none; padding:6px 14px; border-radius:4px; cursor:pointer;">保存设置</button>
-                    <span id="advanced-settings-status" style="font-size:0.85em; color:#888;"></span>
-                </div>
+                    <div class="book-data" hidden>
+                        <p>全书 {{ book.chapters }} 节</p>
+                        {% if not lan and book.location and book.location != '.' %}
+                        <p class="location">{{ icon('folder') }}{{ book.location }}</p>
+                        {% endif %}
+                        {% if book.progress_percent is not none %}
+                        <h3>上次朗读</h3>
+                        <div class="progress-track"><div class="progress-fill" data-progress="{{ book.progress_percent }}"></div></div>
+                        <p>第 {{ (book.progress.chapter_index or 0) + 1 }} / {{ book.chapters }} 节（{{ book.progress_percent }}%）</p>
+                        {% if book.progress_detail %}
+                        <p>章节 {{ book.progress_detail.chapter_title }}<br>字数 {{ book.progress_detail.read_words }} / {{ book.progress_detail.total_words }}</p>
+                        {% endif %}
+                        {% endif %}
+                    </div>
+                </article>
+                {% endfor %}
             </div>
         </div>
-        <div id="trash-section" class="jobs-section" style="display:none; margin-top:12px;">
-            <div style="color:#555; font-size:0.9em;">🗑️ 备份区</div>
-            <div id="trash-warning" role="status" style="color:#b44; font-size:0.85em;"></div>
-            <div id="trash-list" class="job-list"></div>
-            <div style="margin-top:8px;">
-                <button onclick="clearTrash()" style="background:#c0392b; color:#fff; border:none; padding:6px 10px; border-radius:4px; cursor:pointer;">清空备份区</button>
-            </div>
+        <div id="no-results" class="empty-msg" hidden>
+            {{ icon('search') }}
+            <h2>没有找到匹配的书籍</h2>
+            <button id="clear-search">清除搜索</button>
         </div>
-    </div>
+    </main>
 
-    <script src="/static/js/reading-position.js"></script>
+    {% macro panel(id, title) %}
+    <dialog class="drawer" id="{{ id }}" aria-labelledby="{{ id }}-title">
+        <header>
+            <h2 id="{{ id }}-title">{{ title }}</h2>
+            <button data-close aria-label="关闭{{ title }}" autofocus>{{ icon('close') }}</button>
+        </header>
+        <div class="panel-body">{{ caller() }}</div>
+    </dialog>
+    {% endmacro %}
+    {% call panel('book-panel', '书籍详情') %}
+        <div id="detail-content"></div>
+    {% endcall %}
+    {% if not lan %}
+    {% call panel('import-panel', '导入书籍') %}
+        <div class="import-buttons">
+            <button onclick="openImportFilePicker()">{{ icon('file') }}选择文件</button>
+            <button onclick="openImportDirPicker()">{{ icon('folder') }}选择文件夹</button>
+        </div>
+        <p>可批量导入 EPUB、MOBI、AZW3、FB2、TXT 和 PDF。选择文件夹会上传其中所有支持的电子书。</p>
+        <label><input type="checkbox" id="sanitize-name">书名仅保留中英文和数字</label>
+        <input type="file" id="import-files" accept=".epub,.mobi,.azw3,.fb2,.txt,.pdf" multiple hidden>
+        <input type="file" id="import-dir" accept=".epub,.mobi,.azw3,.fb2,.txt,.pdf" multiple webkitdirectory hidden>
+        <hr>
+        <button id="scan" class="outline" onclick="scanConfigImport()">{{ icon('scan') }}自动扫描书籍</button>
+        <p>在已配置的书籍目录中查找处理过的 *_data 文件夹。</p>
+        <hr>
+        <h3>导入任务</h3>
+        <div id="job-warning" role="status"></div>
+        <div id="job-list"></div>
+    {% endcall %}
+    {% call panel('advanced-settings', '书库设置') %}
+        <h3>手机与 iPad</h3>
+        <p>请先在电脑上运行 start-lan.bat，再用同一局域网内的手机或 iPad 扫码配对。</p>
+        <a class="primary" href="http://127.0.0.1:8124/" target="_blank" rel="noopener noreferrer">打开局域网配对页 {{ icon('arrow') }}</a>
+        <hr>
+        <h3>书籍目录</h3>
+        <div id="dir-list">
+            {% for dir in directories_config %}
+            <div class="dir-tag">
+                {{ icon('folder') }}
+                <span>{{ '项目根目录' if dir == '.' else dir }}</span>
+                {% if dir != '.' %}
+                <button data-path="{{ dir }}" onclick="removeDirectory(this.dataset.path)" aria-label="移除 {{ dir }}" title="移除目录">{{ icon('close') }}</button>
+                {% endif %}
+            </div>
+            {% else %}<p>暂无已配置的目录</p>{% endfor %}
+        </div>
+        <label class="keep-index"><input type="checkbox" id="keep-index">移除目录时保留书籍索引</label>
+        <hr>
+        <h3>高级设置</h3>
+        <div class="advanced-fields">
+            <label>朗读进度写盘间隔（秒）<input type="number" step="0.1" min="0" id="cfg-reading-interval"></label>
+            <label>已结束的导入任务保留条数<input type="number" step="1" min="0" id="cfg-import-max"></label>
+            <small>设为 0 时保留全部已结束的任务。</small>
+            <label>书籍缓存最大数量<input type="number" step="1" min="0" id="cfg-cache-max"></label>
+        </div>
+        <div id="advanced-settings-status" role="status"></div>
+        <button class="primary" id="save-advanced" onclick="saveAdvancedSettings()">保存设置</button>
+    {% endcall %}
+    {% call panel('trash-section', '备份区') %}
+        <p>移入备份区的书籍可以恢复到书库。清空后无法恢复。</p>
+        <div id="trash-warning" role="status"></div>
+        <div id="trash-list"></div>
+        <button class="danger" id="clear-trash" onclick="clearTrash()" disabled>清空备份区</button>
+    {% endcall %}
+    {% endif %}
+
+    <script src="/static/js/dialogs.js"></script>
+    <script src="/static/js/library.js"></script>
+    <script src="/static/js/reading-position.js?v=2"></script>
     <script>
         if (window.ReadingPosition) {
-            // 封面加载慢时也要立即显示继续阅读；往返缓存恢复页面时重新核对位置。
-            ReadingPosition.refreshShelf();
+            function refreshPositions() {
+                ReadingPosition.refreshShelf();
+                window.Shelf?.refresh();
+            }
+            refreshPositions();
             window.addEventListener('pageshow', event => {
-                if (event.persisted) ReadingPosition.refreshShelf();
+                if (event.persisted) refreshPositions();
             });
             window.addEventListener('storage', event => {
-                if (!event.key || event.key.startsWith('reader3_scroll_')) ReadingPosition.refreshShelf();
+                if (!event.key || event.key.startsWith('reader3_scroll_')) refreshPositions();
             });
         }
         const JOB_POLL_INTERVAL_MS = 2000;
@@ -344,6 +238,8 @@
                 console.log(type, text);
                 return;
             }
+            const host = document.querySelector('.drawer[open]') || document.body;
+            if (container.parentElement !== host) host.appendChild(container);
             const el = document.createElement('div');
             el.className = 'message-item ' + (type || 'info');
             el.textContent = text;
@@ -364,13 +260,8 @@
         }
 
         function toggleAdvancedSettings() {
-            const panel = document.getElementById('advanced-settings');
-            if (!panel) return;
-            const visible = panel.style.display === 'block';
-            panel.style.display = visible ? 'none' : 'block';
-            if (!visible) {
-                loadAdvancedSettings();
-            }
+            Shelf.open('advanced-settings');
+            loadAdvancedSettings();
         }
 
         const advancedFields = {
@@ -470,15 +361,21 @@
         
         const removingDirectories = new Set();
         async function removeDirectory(path) {
-            if (removingDirectories.has(path) || !confirm('确定要移除这个目录吗？\n' + path)) {
-                return;
-            }
+            if (removingDirectories.has(path)) return;
             removingDirectories.add(path);
+            const keep = document.getElementById('keep-index').checked;
+            let confirmed = false;
             try {
+                confirmed = await Dialogs.confirm({
+                    title: '移除目录？', action: '移除目录', danger: true,
+                    message: path + '\n' + (keep ? '书籍索引将保留。' : '同时移除该目录的书籍索引，原文件会保留。')
+                });
+                if (!confirmed) return;
+
                 const response = await fetch('/api/config/remove-directory', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ path: path, keep_index: document.getElementById('keep-index').checked })
+                    body: JSON.stringify({ path: path, keep_index: keep })
                 });
                 
                 const data = await response.json();
@@ -488,8 +385,10 @@
                 showMessage('error', '移除失败: ' + e.message);
             } finally {
                 removingDirectories.delete(path);
-                cardsNeedRefresh = true;
-                refreshJobs();
+                if (confirmed) {
+                    cardsNeedRefresh = true;
+                    refreshJobs();
+                }
             }
         }
         // Starlette 每个 multipart 请求最多接收 1000 个文件。
@@ -532,12 +431,13 @@
                 showMessage('success', '已提交 ' + jobs + ' 本书的导入任务，进度见任务列表');
             }
         }
-        document.getElementById('import-files').addEventListener('change', uploadBooks);
-        document.getElementById('import-dir').addEventListener('change', uploadBooks);
+        document.getElementById('import-files')?.addEventListener('change', uploadBooks);
+        document.getElementById('import-dir')?.addEventListener('change', uploadBooks);
         let scanning = false;
         async function scanConfigImport() {
             if (scanning) return;
             scanning = true;
+            document.getElementById('scan').disabled = true;
             try {
                 const resp = await fetch('/api/import/scan-config', { method: 'POST' });
                 const data = await resp.json();
@@ -556,6 +456,7 @@
                 showMessage('error', '请求失败: ' + e.message);
             } finally {
                 scanning = false;
+                document.getElementById('scan').disabled = false;
             }
         }
 
@@ -579,12 +480,11 @@
                 div.className = 'job-item';
                 const name = job.display_name || (job.file || '').split(/[\\/]/).pop();
                 const badge = document.createElement('span');
-                badge.className = 'status';
+                badge.className = 'status ' + status;
                 badge.textContent = labels[status] || '未知';
                 div.append(badge, name + (job.error ? ' - ' + job.error : ''));
                 if (job.id && (job.can_retry ?? (status === 'error'))) {
                     const button = document.createElement('button');
-                    button.style.marginLeft = '8px';
                     button.textContent = '重试';
                     button.disabled = retrying.has(job.id);
                     button.addEventListener('click', () => {
@@ -596,6 +496,7 @@
                 list.appendChild(div);
             }
             const { queued, running, done, error, skipped } = counts;
+            document.getElementById('job-dot').hidden = !(queued || running || error);
             summary.textContent = jobs.length
                 ? `正在导入 ${running} 本，排队 ${queued} 本，成功 ${done} 本，失败 ${error} 本，已跳过 ${skipped} 本`
                 : '暂无任务';
@@ -619,6 +520,7 @@
             if (directories) document.getElementById('dir-list').replaceWith(directories);
             updateProgressBars();
             window.ReadingPosition?.refreshShelf();
+            window.Shelf?.refresh();
         }
 
         async function refreshJobs() {
@@ -669,6 +571,7 @@
             }
         }
         function startJobPolling() {
+            if (!document.getElementById('job-list')) return;
             window.jobInterval = setInterval(() => { if (!polling) refreshJobs(); }, JOB_POLL_INTERVAL_MS);
             refreshJobs();
         }
@@ -684,7 +587,7 @@
             if (!event.persisted) return;
             cardsNeedRefresh = true;
             startJobPolling();
-            if (document.getElementById('trash-section').style.display === 'block') loadTrash();
+            if (document.getElementById('trash-section')?.open) loadTrash();
         });
 
         async function retryImportJob(jobId) {
@@ -732,7 +635,7 @@
                     cardsNeedRefresh = true;
                     refreshJobs();
                 }
-                if (document.getElementById('trash-section').style.display !== 'none') await loadTrash();
+                if (document.getElementById('trash-section').open) await loadTrash();
             }
         }
 
@@ -746,7 +649,10 @@
                     revision: el.getAttribute('data-revision') || undefined
                 }));
             if (!books.length) { showMessage('warn', '请先选择要删除的书籍'); return; }
-            if (!confirm('确定将所选书籍移入备份区吗？')) return;
+            if (!await Dialogs.confirm({
+                title: '移入备份区？', action: '移入备份区', danger: true,
+                message: '所选的 ' + books.length + ' 本书会从书库移除，可以在备份区恢复。'
+            })) return;
             return updateTrash('delete', { books }, data => {
                 const removed = data.removed.length;
                 const errors = data.errors || [];
@@ -755,13 +661,12 @@
             });
         }
         function toggleTrash() {
-            const sec = document.getElementById('trash-section');
-            const v = sec.style.display === 'none';
-            sec.style.display = v ? 'block' : 'none';
-            if (v) loadTrash();
+            Shelf.open('trash-section');
+            loadTrash();
         }
         async function loadTrash() {
             const revision = ++trashReadRevision;
+            document.getElementById('clear-trash').disabled = true;
             const warning = document.getElementById('trash-warning');
             try {
                 const resp = await fetch('/api/books/trash', { cache: 'no-store' });
@@ -774,14 +679,22 @@
                 const list = document.getElementById('trash-list');
                 list.innerHTML = '';
                 const items = data.items;
-                if (!items.length) { list.innerHTML = '<div class="job-item">备份区为空</div>'; return; }
+                document.getElementById('clear-trash').disabled = !items.length;
+                if (!items.length) {
+                    list.innerHTML = '<div class="empty-backup"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><use href="#icon-archive"/></svg>备份区为空</div>';
+                    return;
+                }
                 for (const it of items) {
                     const div = document.createElement('div');
                     div.className = 'job-item';
                     const label = document.createElement('span');
-                    label.textContent = (it.id || '') + (it.title ? (' - ' + it.title) : '') + (it.original_dir ? (' @ ' + it.original_dir) : '');
+                    label.textContent = it.title || it.id;
+                    if (it.original_dir) {
+                        const path = document.createElement('small');
+                        path.textContent = it.original_dir;
+                        label.appendChild(path);
+                    }
                     const btn = document.createElement('button');
-                    btn.style.marginLeft = '8px';
                     btn.textContent = '恢复';
                     btn.addEventListener('click', () => restoreTrash(it.key || it.id, data.revision));
                     div.appendChild(label);
@@ -803,8 +716,13 @@
         }
         async function clearTrash() {
             if (!trashSnapshot) return showMessage('warn', '请等待备份列表加载成功后再清空');
-            if (trashBusy || !confirm('确定永久删除备份区中的全部书籍吗？清空后无法恢复。')) return;
-            return updateTrash('trash/clear', {}, () => showMessage('success', '备份区已清空'), trashSnapshot);
+            const snapshot = trashSnapshot;
+            if (trashBusy || !await Dialogs.confirm({
+                title: '清空备份区？', message: '所有备份书籍将被永久删除，清空后无法恢复。',
+                action: '永久删除', danger: true
+            })) return;
+            if (snapshot !== trashSnapshot) return showMessage('warn', '备份列表已变化，请重新确认');
+            return updateTrash('trash/clear', {}, () => showMessage('success', '备份区已清空'), snapshot);
         }
 
         function updateProgressBars() {

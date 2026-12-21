@@ -27,7 +27,7 @@ function reader(saved = []) {
   }
   const page = {
     URLSearchParams, SERVER_SAVED_REFS: saved, RESUME_PARAM: null,
-    control, messages, prompt: () => 'Sample', confirm: () => true,
+    control, messages, Dialogs: { prompt: () => 'Sample', confirm: () => true },
     document: { getElementById: control, createElement: () => ({ dataset: {} }) },
     saveTTSSettings: () => true, showMessage(...args) { messages.push(args); },
     setTimeout() {}, loadTrainedModels() {}, console: { error() {}, log() {} },
@@ -88,8 +88,8 @@ test('a browser folder on a separate speech host stays usable without replacing 
       yield { kind: 'file', name: 'ignore.txt' };
     },
   });
-  page.prompt = (_, current) => {
-    defaults.push(current);
+  page.Dialogs.prompt = ({ value }) => {
+    defaults.push(value);
     return '"/remote/voices/"';
   };
   page.fetch = async () => response({ detail: 'unknown path' }, 400);
@@ -115,6 +115,18 @@ test('failed preset requests and rejected control commands never report success'
   assert.deepEqual(page.messages.map(([kind]) => kind), ['error', 'error', 'warn', 'warn']);
   assert.match(page.messages[0][1], /disk full/);
   assert.match(page.messages[3][1], /offline/);
+});
+
+test('cancelling a service action or preset prompt never sends a request', async () => {
+  const page = reader();
+  const calls = [];
+  page.fetch = async url => { calls.push(url); return response({ success: true }); };
+  page.Dialogs = { prompt: async () => null, confirm: async () => false };
+  await page.saveIndexTTSPreset();
+  await page.indexttsControl('exit');
+  await page.gptsovitsControl('exit');
+  assert.deepEqual(calls, []);
+  assert.deepEqual(page.messages, []);
 });
 
 test('presets retain zero values, random sampling and the emotion text toggle', async () => {

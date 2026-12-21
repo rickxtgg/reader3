@@ -112,6 +112,7 @@ window.ReadingPosition = (() => {
       url.searchParams.delete('resume_chapter');
       url.searchParams.delete('resume_href');
       link.hidden = !saved || (!saved.href && saved.chapter >= Number(chapters));
+      link.dataset.lastRead = saved?.timestamp || 0;
       if (!link.hidden) {
         url.searchParams.set('resume_chapter', saved.chapter);
         if (saved.href) url.searchParams.set('resume_href', saved.href);

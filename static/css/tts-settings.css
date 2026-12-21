@@ -1,0 +1,207 @@
+/* 引擎和音频列表由设置脚本在加载后显示。 */
+#gptsovits-settings,
+#indextts-settings,
+#gptsovits-ref-list,
+#indextts-spk-server,
+#preload-detail,
+.tts-gpt-target,
+.tts-index-target {
+    display: none;
+}
+
+#tts-settings-content:has(#tts-engine option[value="edge"]:checked) .tts-upload,
+.tts-emotion:not(:has(input:checked)) #indextts-emo-text {
+    display: none;
+}
+
+#tts-settings-content:has(#tts-engine option[value="gptsovits"]:checked) .tts-gpt-target,
+#tts-settings-content:has(#tts-engine option[value="indextts"]:checked) .tts-index-target {
+    display: inline;
+}
+
+.tts-common {
+    display: grid;
+    gap: 8px;
+    margin-block: 14px 18px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--line);
+}
+
+.tts-stack,
+.tts-field,
+.tts-emotion,
+.tts-pair {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+}
+
+.tts-field,
+.tts-emotion {
+    gap: 7px;
+    font-size: 13px;
+}
+
+.tts-field small {
+    font-size: 12px;
+    color: var(--muted);
+}
+
+.tts-pair {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 12px;
+}
+
+.tts-options,
+.tts-inline,
+.tts-check {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+}
+
+.tts-options {
+    flex-wrap: wrap;
+    column-gap: clamp(10px, 2vw, 22px);
+}
+
+.tts-check {
+    min-height: 26px;
+    cursor: pointer;
+    font-size: 13px;
+}
+
+.tts-check input {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    cursor: pointer;
+    accent-color: var(--accent);
+}
+
+.tts-range {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) 4em;
+    align-items: center;
+    gap: 12px;
+    font-size: 13px;
+}
+
+.tts-range input {
+    width: 100%;
+    min-width: 0;
+    height: 24px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+
+.tts-range span {
+    text-align: right;
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+}
+
+#tts-settings-content :where(select, input[type="text"], input[type="number"], button) {
+    min-width: 0;
+    min-height: 36px;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 14px;
+    line-height: 1.4;
+}
+
+#tts-settings-content :is(select, input[type="text"], input[type="number"]) {
+    width: 100%;
+    text-overflow: ellipsis;
+}
+
+#tts-settings-content input::placeholder {
+    color: var(--muted);
+}
+
+#tts-settings-content button {
+    flex: none;
+    cursor: pointer;
+    background: var(--soft);
+    font-size: 13px;
+}
+
+#tts-settings-content button:hover {
+    color: var(--accent);
+    border-color: currentColor;
+}
+
+#tts-settings-content button.tts-danger,
+#tts-settings-content #preload-detail button {
+    color: var(--danger);
+    background: var(--surface);
+}
+
+#tts-settings-content :is(input, select, button, summary):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.tts-engine-settings > .tts-stack,
+.tts-group > .tts-stack {
+    padding-bottom: 18px;
+}
+
+.tts-group {
+    border-top: 1px solid var(--line);
+}
+
+.tts-group summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 4px 14px 0;
+    list-style: none;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+}
+
+.tts-group summary::-webkit-details-marker {
+    display: none;
+}
+
+.tts-group summary::after {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: rotate(45deg) translate(-1px, -1px);
+}
+
+.tts-group[open] summary,
+.tts-group summary:hover {
+    color: var(--accent);
+}
+
+.tts-group[open] summary::after {
+    transform: rotate(225deg) translate(-1px, -1px);
+}
+
+#preload-detail {
+    max-height: 220px;
+    overflow: auto;
+    color: var(--muted);
+}
+
+/* 窄屏给路径和长预设名称留出完整的一行。 */
+@media (max-width: 380px) {
+    .tts-inline:has(button + button) {
+        flex-wrap: wrap;
+    }
+
+    #tts-settings-content .tts-inline:has(button + button) button {
+        flex: 1;
+    }
+}

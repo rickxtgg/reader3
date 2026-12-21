@@ -158,11 +158,39 @@ test('filtered memory cleanup distinguishes both book directory and voice engine
   assert.equal(await tts.getPreloadBlobByText('a', gpt), other);
 });
 
+test('filtered cleanup applies only to the scope shown when confirmation opened', async () => {
+  const html = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
+  const fields = {
+    'tts-preload-filter': { value: 'book_engine', selectedOptions: [{ textContent: '当前书籍+引擎' }] },
+    'tts-engine': { value: 'edge' },
+  };
+  let accept, removed;
+  const page = {
+    BOOK_ID: 'book', document: { getElementById: id => fields[id] },
+    Dialogs: { confirm: ({ message }) => {
+      assert.match(message, /当前书籍\+引擎/);
+      return new Promise(resolve => { accept = resolve; });
+    }},
+    TTS: { clearIDBPreload: async filter => { removed = filter; return true; } },
+    refreshOpenPreloadPanel() {}, updateTTSStatus() {},
+  };
+  page.window = page;
+  vm.runInNewContext(html.slice(html.indexOf('function getSelectedPreloadFilter()'),
+    html.indexOf('function refreshOpenPreloadPanel()')), page);
+  const pending = page.clearFilteredPreloadCache();
+  fields['tts-preload-filter'].value = 'all';
+  fields['tts-engine'].value = 'indextts';
+  assert.equal(removed, undefined);
+  accept(true);
+  await pending;
+  assert.deepEqual({ ...removed }, { book: 'book', engine: 'edge' });
+});
+
 test('clear all confirms before stopping and reports an incomplete server deletion', async () => {
   const html = readFileSync(path.join(__dirname, '../templates/reader.html'), 'utf8');
   const calls = [];
   const page = {
-    confirm: () => false, ttsStop: async () => calls.push('stop'),
+    Dialogs: { confirm: () => false }, ttsStop: async () => calls.push('stop'),
     TTS: { clearIDBPreload: async () => { calls.push('local'); return true; } },
     fetch: async () => { calls.push('server'); return { ok: false }; },
     knownMissingKeys: new Set(['missing']), refreshOpenPreloadPanel() {},
@@ -173,7 +201,7 @@ test('clear all confirms before stopping and reports an incomplete server deleti
     html.indexOf('window.clearTTSCache =')), page);
   await page.clearTTSCache();
   assert.deepEqual(calls, []);
-  page.confirm = () => true;
+  page.Dialogs.confirm = () => true;
   await page.clearTTSCache();
   assert.deepEqual(calls, ['stop', 'local', 'server', '服务端缓存清除失败']);
   assert.equal(page.knownMissingKeys.size, 0);

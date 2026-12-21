@@ -15,13 +15,13 @@ function library() {
     set innerHTML(value) { this.rows = value ? [value] : []; },
   };
   const fields = {
-    'trash-section': { style: { display: 'block' } },
+    'trash-section': { open: true }, 'clear-trash': {},
     'trash-list': list,
     'trash-warning': { textContent: '' },
   };
   const page = {
     fields, messages: [], reloads: 0, refreshes: 0, cardsNeedRefresh: false,
-    reads: 0, writes: 0, confirm: () => true,
+    reads: 0, writes: 0, Dialogs: { confirm: () => true },
     location: { reload() { page.reloads++; } },
     showMessage(...args) { page.messages.push(args); },
     refreshJobs() { page.refreshes++; },
@@ -114,4 +114,27 @@ test('clearing requires a successfully loaded snapshot and ignores buttons from 
   await page.loadTrash();
   await page.clearTrash();
   assert.equal(page.writes, 0);
+});
+
+test('canceling move or clear never writes to the library', async () => {
+  const page = library();
+  page.Dialogs.confirm = async () => false;
+  await page.loadTrash();
+  await page.deleteSelected();
+  await page.clearTrash();
+  assert.equal(page.writes, 0);
+});
+
+test('a pending clear cannot delete a newer backup snapshot', async () => {
+  const page = library();
+  await page.loadTrash();
+  let accept;
+  page.Dialogs.confirm = () => new Promise(resolve => { accept = resolve; });
+  const pending = page.clearTrash();
+  page.read = () => response({ items: [{ id: 'new' }], revision: 'newer' });
+  await page.loadTrash();
+  accept(true);
+  await pending;
+  assert.equal(page.writes, 0);
+  assert.match(page.messages.at(-1)[1], /重新确认/);
 });

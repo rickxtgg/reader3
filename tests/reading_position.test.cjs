@@ -205,7 +205,7 @@ test('an outdated paragraph does not report success or stay queued for the next 
   };
   context.window = context;
   vm.runInNewContext(reader.slice(reader.indexOf('function initTTSParagraphs('),
-    reader.indexOf('function updateSelectionVisuals(')), context);
+    reader.indexOf('function highlightParagraph(')), context);
   context.initTTSParagraphs(false);
   assert.deepEqual(messages, ['warn']);
   assert.equal(context.pendingResumeParagraph, null);

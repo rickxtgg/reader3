@@ -61,6 +61,13 @@
   const control = id => document.getElementById(id);
   const engines = Object.keys(fields);
   const read = el => el.type === 'checkbox' ? el.checked : el.value;
+  // 配对设备沿用电脑的模型、音色和服务地址，旧的本地设置也不能覆盖这些参数。
+  const lanFields = {
+    edge: fields.edge,
+    gptsovits: fields.gptsovits.filter(([, , param]) => param === 'speed_factor'),
+    indextts: [],
+  };
+  const activeFields = engine => (SERVER_TTS_CONFIG.lan ? lanFields : fields)[engine];
 
   function updateVisibility() {
     const selected = control('tts-engine').value;
@@ -82,7 +89,9 @@
       control('edge-' + name + '-value').textContent = edgeValue(name);
     }
     control('gptsovits-speed-value').textContent = control('gptsovits-speed').value + 'x';
-    control('indextts-emo-alpha-value').textContent = control('indextts-emo-alpha').value;
+    if (!SERVER_TTS_CONFIG.lan) {
+      control('indextts-emo-alpha-value').textContent = control('indextts-emo-alpha').value;
+    }
     updateVisibility();
   }
 
@@ -94,11 +103,11 @@
       skipCopyright: ttsSkipCopyright,
       preload: TTS_PRELOAD_COUNT,
       engine: control('tts-engine').value,
-      uploadToServer: control('tts-upload-to-server').checked,
+      uploadToServer: control('tts-upload-to-server')?.checked,
     };
     for (const engine of engines) {
       settings[engine] = {};
-      for (const [key, suffix] of fields[engine]) {
+      for (const [key, suffix] of activeFields(engine)) {
         settings[engine][key] = read(control(engine + '-' + suffix));
       }
     }
@@ -117,7 +126,7 @@
     control('tts-auto-advance').checked = settings.autoAdvance !== false;
     control('tts-skip-toc').checked = settings.skipToc !== false;
     control('tts-skip-copyright').checked = settings.skipCopyright !== false;
-    control('tts-upload-to-server').checked = !!settings.uploadToServer;
+    if (!SERVER_TTS_CONFIG.lan) control('tts-upload-to-server').checked = !!settings.uploadToServer;
     TTS_PRELOAD_COUNT = [settings.preload, SERVER_PRELOAD_DEFAULT, -1]
       .find(value => Number.isSafeInteger(value) && value >= -1);
     control('tts-preload-count').value = TTS_PRELOAD_COUNT;
@@ -125,7 +134,7 @@
       .find(engine => engines.includes(engine));
 
     for (const engine of engines) {
-      for (const [key, suffix, param] of fields[engine]) {
+      for (const [key, suffix, param] of activeFields(engine)) {
         const el = control(engine + '-' + suffix);
         const value = settings[engine]?.[key] ?? (param ? SERVER_TTS_CONFIG[engine]?.[param] : undefined);
         if (value != null) {
@@ -169,7 +178,7 @@
   function getParams() {
     const engine = control('tts-engine').value;
     const params = ['engine=' + engine];
-    for (const [key, suffix, param] of fields[engine]) {
+    for (const [key, suffix, param] of activeFields(engine)) {
       if (!param) continue;
       const el = control(engine + '-' + suffix);
       let value = read(el);
@@ -179,7 +188,7 @@
       if (value === '' && !['ref', 'spk', 'emo', 'prompt', 'emoText'].includes(key)) continue;
       params.push(param + '=' + encodeURIComponent(value));
     }
-    if (engine === 'gptsovits') {
+    if (engine === 'gptsovits' && !SERVER_TTS_CONFIG.lan) {
       if (control('gptsovits-streaming').checked) params.push('media_type=wav');
       const key = modelKey(control('gptsovits-url').value);
       let version = unsavedVersions.get(key);
