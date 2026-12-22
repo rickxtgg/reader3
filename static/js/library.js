@@ -59,11 +59,14 @@ window.Shelf = (() => {
       if (event.target === panel && event.clientX < panel.getBoundingClientRect().left) panel.close();
     });
     panel.addEventListener('close', () => {
+      if (panel === byId('book-panel')) detailCard = null;
       if (panel.contains(byId('message-container'))) document.body.append(byId('message-container'));
     });
   }
 
-  function showDetails(card) {
+  let detailCard;
+  function renderDetails(card) {
+    detailCard = card;
     const content = byId('detail-content');
     content.replaceChildren();
     content.dataset.bookKey = card.querySelector('.resume-link').dataset.progressKey;
@@ -81,6 +84,25 @@ window.Shelf = (() => {
     }
     const handoff = card.querySelector('.handoff');
     if (handoff) content.querySelector('.book-data').append(handoff.cloneNode(true));
+  }
+  function refreshDetails() {
+    if (!byId('book-panel').open || !detailCard) return;
+    const content = byId('detail-content');
+    if (!byId('book-cards').contains(detailCard)) {
+      // 导入或恢复后，同名的新副本不能沿用原来详情中的阅读和朗读链接。
+      const card = cards().find(item =>
+        item.querySelector('.resume-link').dataset.progressKey === content.dataset.bookKey);
+      if (card) renderDetails(card);
+      else byId('book-panel').close();
+      return;
+    }
+    const local = detailCard.querySelector('.resume-link');
+    const copy = content.querySelector('.primary');
+    if (local.hidden ? copy : !copy) renderDetails(detailCard);
+    else if (copy && copy.href !== local.href) copy.href = local.href;
+  }
+  function showDetails(card) {
+    renderDetails(card);
     open('book-panel');
     refreshHandoffs();
   }
@@ -93,6 +115,7 @@ window.Shelf = (() => {
 
   // 本机最近阅读优先。首次用新设备打开书架时，在同一位置提供其他设备的接读入口。
   function showRecent(remoteOnly = false) {
+    if (!remoteOnly) refreshDetails();
     let latest;
     for (const link of document.querySelectorAll('.book-card .resume-link:not([hidden])')) {
       if (!latest || Number(link.dataset.lastRead) > Number(latest.dataset.lastRead)) latest = link;
@@ -197,6 +220,7 @@ window.Shelf = (() => {
       const response = await fetch('/api/reading-position?device_id=' + encodeURIComponent(device), {
         cache: 'no-store', signal: window.AbortSignal?.timeout?.(10000),
       });
+      if (response.status >= 500) return;
       data = response.ok ? await response.json() : null;
     } catch { return; } // 网络暂时不可用时，仍可使用书库和本机记录。
     if (request === generation && grid === byId('book-cards')) {

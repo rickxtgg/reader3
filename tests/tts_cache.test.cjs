@@ -323,6 +323,31 @@ test('a zero limit clears preloads in bulk and stops the next chapter queue', as
   assert.equal(indexedDB.stores.blobs.size, 0);
 });
 
+test('disabling preloads in one tab stops other tabs from refilling the shared store', async () => {
+  const indexedDB = cacheDB();
+  const store = new Map();
+  const localStorage = { getItem: k => store.get(k), setItem: (k, v) => store.set(k, v) };
+  const events = {};
+  const first = cachePage({ indexedDB, localStorage });
+  const other = cachePage({ indexedDB, localStorage, addEventListener: (k, fn) => { events[k] = fn; } });
+  const key = 'TTS_PRELOAD_LIMITS';
+  await other.tts.setPreloadBlobByText('a', new Blob(['early']));
+  other.tts.startPreloadQueue(['b']);
+  localStorage.setItem(key, '{"maxItems":-1,"maxTotalMB":0}');
+  events.storage?.({ key });
+  assert.equal(other.tts.getPreloadLimits().maxItems, 300);
+  first.tts.setPreloadLimits({ maxItems: 0 });
+  await first.tts.enforceLimits();
+  events.storage?.({ key });
+  await other.tts.setPreloadBlobByText('b', new Blob(['late']));
+  assert.equal((await first.tts.getPreloadStats()).count, 0);
+  assert.equal(other.workers[0].closed, true);
+  first.tts.setPreloadLimits({ maxItems: 10 });
+  events.storage?.({ key });
+  assert.equal(other.tts.getPreloadLimits().maxItems, 10);
+  assert.equal(await other.tts.getPreloadBlobByText('a'), null);
+});
+
 test('a transient IndexedDB open error does not disable caching for the whole page', async () => {
   let calls = 0;
   const { tts } = cachePage({ indexedDB: { open() { calls++; throw new Error('busy'); } } });
@@ -391,6 +416,21 @@ test('clearing preloads ignores both late worker messages and in-flight key calc
   await late({ data: { type: 'preload_blob', id: 0, text: 'a', ttsParams: originalVoice, blob: new Blob(['late']) } });
   assert.equal(tts.getPreloadBlob(0), null);
   assert.equal(await tts.getPreloadBlobByText('a'), null);
+});
+
+test('a result queued before changing chapters cannot populate the next chapter', async () => {
+  const { tts, workers } = cachePage({ indexedDB: cacheDB() });
+  const result = text => ({ data: {
+    type: 'preload_blob', id: 0, text, ttsParams: originalVoice, blob: new Blob([text]),
+  } });
+  tts.startPreloadQueue(['old']);
+  const queued = workers[0].onmessage;
+  tts.startPreloadQueue(['new']);
+  await queued(result('old'));
+  assert.equal(tts.getPreloadBlob(0), null);
+  assert.equal((await tts.getPreloadStats()).count, 0);
+  await workers.at(-1).onmessage(result('new'));
+  assert.equal(await tts.getPreloadBlob(0).text(), 'new');
 });
 
 test('scoped cleanup or a new queue during key calculation leaves no stale audio by paragraph id', async () => {

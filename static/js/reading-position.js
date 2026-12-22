@@ -130,6 +130,7 @@ window.ReadingPosition = (() => {
 
   function watchBookAnchors(turn, confirm) {
     const content = document.getElementById?.('book-content');
+    let anchorTimer;
     // EPUB 与页面中的控件可能重名。仅在浏览器会选中正文以外的元素时校正位置。
     function correctTarget() {
       let name = location.hash.slice(1);
@@ -147,7 +148,7 @@ window.ReadingPosition = (() => {
         if (turn) confirm(turn.timestamp);
         return;
       }
-      setTimeout(() => {
+      anchorTimer = setTimeout(() => {
         correctTarget();
         if (turn) confirm(turn.timestamp);
       }, 0);
@@ -168,12 +169,14 @@ window.ReadingPosition = (() => {
       const timestamp = Date.now();
       // 再点同一条脚注时浏览器不触发 hashchange。正文脚注临时跳转不覆盖阅读位置。
       const repeated = location.hash === link.hash;
-      setTimeout(() => {
+      clearTimeout(anchorTimer);
+      anchorTimer = setTimeout(() => {
         if (location.hash !== link.hash) return;
         if (toc || repeated) correctTarget();
         if (toc) confirm(timestamp);
       }, 0);
     });
+    return () => clearTimeout(anchorTimer);
   }
 
   function watch(main, restore) {
@@ -197,12 +200,14 @@ window.ReadingPosition = (() => {
     let restoredTop = null;
     let moved = false;
     let syncWarning = false;
+    let syncRequest = 0;
     let resumeWhenVisible;
 
     async function send(position) {
       const id = deviceId();
       const { bookId, bookDir, progressKey } = main.dataset;
       if (!id || !bookId || !bookDir || !progressKey) return;
+      const request = ++syncRequest;
       let warning = '阅读位置已保存在本机，暂时无法同步到其他设备';
       try {
         const anchor = locator.capture(position.scroll);
@@ -220,9 +225,9 @@ window.ReadingPosition = (() => {
         if (response.status === 401) warning = '配对已过期，阅读位置仅保存在本机，请返回书库重新配对';
         if (response.status === 409) warning = '书籍已变更，无法同步阅读位置，请返回书库刷新';
         if (!response.ok) throw new Error();
-        syncWarning = false;
+        if (request === syncRequest) syncWarning = false;
       } catch {
-        if (!syncWarning && document.visibilityState !== 'hidden') {
+        if (request === syncRequest && !syncWarning && document.visibilityState !== 'hidden') {
           window.showMessage?.('warn', warning);
           syncWarning = true;
         }
@@ -247,11 +252,16 @@ window.ReadingPosition = (() => {
       const scroll = range > 0 ? clamp(main.scrollTop / range) : 0;
       return { chapter, href, scroll, timestamp };
     }
-    watchBookAnchors(historyVisit ? null : turn, timestamp => {
-      if (!automatic || document.visibilityState === 'hidden') return;
+    function confirmTurn(timestamp) {
+      if (!automatic) return;
+      if (document.visibilityState === 'hidden') {
+        resumeWhenVisible = () => confirmTurn(timestamp);
+        return;
+      }
       pending = position(timestamp);
       save();
-    });
+    }
+    const cancelAnchor = watchBookAnchors(historyVisit ? null : turn, confirmTurn);
     function manual() {
       automatic = false;
       if (requested !== null) moved = true;
@@ -274,7 +284,13 @@ window.ReadingPosition = (() => {
       clearTimeout(timer);
       timer = setTimeout(save, 300);
     });
-    window.addEventListener('pagehide', save);
+    window.addEventListener('pagehide', () => {
+      // 取消本次进入页面时尚未完成的定位，浏览器返回后仍允许主动选择目录。
+      moved = true;
+      cancelAnchor();
+      resumeWhenVisible = null;
+      save();
+    });
     document.addEventListener?.('visibilitychange', () => {
       if (document.visibilityState === 'hidden') save();
       else if (resumeWhenVisible) {

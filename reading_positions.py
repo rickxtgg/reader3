@@ -74,6 +74,10 @@ def save(path: Path, storage_key: str, update: Update, chapter: int, revision: s
             return
         fields = update.model_dump(include=set(Anchor.model_fields))
         fields["chapter_index"] = chapter
+        # 同一次滚动的重试不应把另一台刚刚读过的设备挤到后面。
+        if (previous and update.read_at and previous.revision == revision
+                and previous.model_dump(include=set(Anchor.model_fields)) == fields):
+            return
         current = Position(**fields, updated_at=now, revision=revision,
                            record_id=previous.record_id if previous else uuid.uuid4().hex)
         others = [row for row in rows if row.device_id != update.device_id]

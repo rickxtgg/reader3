@@ -22,6 +22,7 @@ class ShelfPerformanceTests(unittest.TestCase):
         self.server = load_test_server()
         isolated = patch.multiple(
             self.server, BOOKS_INDEX_FILE=str(self.index), CONFIG=self.config, BOOK_CACHE_MAX=2,
+            _current_config=lambda: self.config,
             _shelf_metadata={}, _book_cache=OrderedDict(),
         )
         isolated.start()

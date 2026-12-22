@@ -56,6 +56,18 @@ class ReadingPositionTests(unittest.TestCase):
             **self.query, "directory": str(directory or self.first),
         }).json()
 
+    def test_retrying_the_same_position_does_not_make_it_the_latest_device(self):
+        positions = self.server.reading_positions
+        path = self.root / "positions.json"
+        first = positions.Update(**self.query, progress_key="key", chapter_index=0, chapter_href="a.xhtml",
+                                 scroll=0.2, read_at=100, device_id="a" * 32, device_type="desktop")
+        second = first.model_copy(update={"device_id": "b" * 32, "device_type": "phone", "scroll": 0.6})
+        for update in (first, second, first):
+            positions.save(path, "key", update, 0, "rev")
+        (_, latest), = positions.latest(path, "c" * 32)
+        self.assertEqual(latest.device_id, second.device_id)
+        self.assertEqual(latest.scroll, 0.6)
+
     def test_shelf_displays_listening_position_and_opens_the_right_copy(self):
         self.book_id = "听 & # 100%_data"
         for shelf in (self.first, self.other):

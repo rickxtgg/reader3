@@ -13,13 +13,21 @@ CONTEXT = 32
 
 
 def _plain_text(chapter: ChapterContent) -> str:
-    text = chapter.text
+    # DOM 的空白规则也包含 U+FEFF。只有 BOM 的缓存同样需要回退到 HTML。
+    text = (chapter.text or "").replace("\ufeff", " ")
     if not text or text.isspace():
         # 部分旧书未保存纯文本。只在缺失时才解析 HTML，避免每次搜索重新解析全书。
         soup = clean_html_content(BeautifulSoup(chapter.content, "html.parser"))
-        text = extract_plain_text(soup.body or soup)
-    # 浏览器的 \s 还包含 U+FEFF。替换为空格，保证下面的空白映射也能识别它。
-    return text.replace("\ufeff", " ")
+        body = soup.body
+        if body is None:
+            # 与导入时相同，旧 HTML 可以省略 body，甚至把正文留在未闭合的 head 中。
+            body = soup.html or soup
+            for head in body.find_all("head", recursive=False):
+                head.unwrap()
+            for tag in body.find_all(["title", "meta", "link", "base"], recursive=False):
+                tag.decompose()
+        text = extract_plain_text(body).replace("\ufeff", " ")
+    return text
 
 
 def _fold_ascii(value: str) -> str:

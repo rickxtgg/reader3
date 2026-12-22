@@ -1229,6 +1229,7 @@ def _build_book_info(book_id: str, base_dir: str, index: dict, entry: Optional[d
     return {
         "id": book_id,
         "revision": revision,
+        "_index_version": metadata.index_version,
         "title": index['title'],
         "author": ", ".join(index.get('authors', [])),
         "chapters": chapters,
@@ -1528,8 +1529,21 @@ def list_reading_positions(device_id, books, *, lan=False):
         record = records.get(public)
         if not record:
             continue
+        # 书架版本不包含单书文件。只复核有接读记录的书，避免轮询时重扫整个书架。
+        folder = Path(item["location"]) / item["id"]
+        index_path = folder / "index.json"
+        try:
+            if file_version(index_path) != item["_index_version"]:
+                index = read_book_index(index_path)
+                if _progress_storage_key(item["id"], item["location"], index) != item["progress_key"]:
+                    continue
+        except (OSError, ValueError):
+            continue
+        revision = _file_revision(folder / "book.json")
+        if revision == "missing":
+            continue
         chapter = record.chapter_index
-        if record.revision != item["revision"]:
+        if record.revision != revision:
             book = load_book_cached(item["id"], item["location"], fallback=False)
             chapter = book and _resolve_progress_chapter(book, chapter, record.chapter_href)
             if chapter is None:
@@ -1576,6 +1590,8 @@ def _resolve_reader_book(data):
 
 
 def notebook_shelf():
+    # 笔记本可在手机已打开的页面中独立刷新，扫描前也要同步电脑上的目录配置。
+    _current_config()
     return scan_all_books(notebook_only=True)
 
 

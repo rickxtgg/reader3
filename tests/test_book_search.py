@@ -46,6 +46,13 @@ class BookSearchTests(unittest.TestCase):
         self.assertEqual(result["match"], "A & B")
         self.assertEqual(result["chapter_title"], "第 1 节")
 
+    def test_legacy_html_without_body_or_with_bom_only_text(self):
+        book = book_with("", "\ufeff \n")
+        for chapter in book.spine:
+            chapter.content = "<html><head><title>旧标题</title></head><p>山谷</p></html>"
+        self.assertEqual(search(book, "山谷")["total"], 2)
+        self.assertEqual(search(book, "旧标题")["total"], 0)
+
     def test_whitespace_mapping_and_ascii_only_folding(self):
         book = book_with("\ufeff山\t \u3000a\n山\x1c\x85A\u00a0山\ufeffA 🍃 É é")
         hit = search(book, " 山\ufeffA ")

@@ -189,21 +189,35 @@
       if (!item?.quote) return null;
       index();
       const { quote, start, end, prefix, suffix } = item;
-      if (Number.isSafeInteger(start) && start >= 0 && end === start + quote.length &&
-          text.startsWith(quote, start)) return range(start, end);
-
-      // 换版可能改变偏移。优先两侧都匹配的原文，同样可信的多个位置不自动划线。
+      // 换版后，原偏移可能恰好落在另一处相同的摘录。上下文也吻合才直接采用。
+      const atOffset = Number.isSafeInteger(start) && start >= 0 && end === start + quote.length &&
+        text.startsWith(quote, start);
       const hasLeft = Boolean(prefix?.trim()), hasRight = Boolean(suffix?.trim());
-      let best = 0, found = -1;
+      const possible = Number(hasLeft) + Number(hasRight);
+      const scoreAt = i => Number(hasLeft && text.endsWith(prefix, i)) +
+        Number(hasRight && text.startsWith(suffix, i + quote.length));
+      if (atOffset && scoreAt(start) === possible) return range(start, end);
+
+      let best = 0, found = -1, count = 0;
       for (let i = text.indexOf(quote); i >= 0; i = text.indexOf(quote, i + 1)) {
-        const left = hasLeft && text.endsWith(prefix, i);
-        const right = hasRight && text.startsWith(suffix, i + quote.length);
-        const score = Number(left) + Number(right);
+        count++;
+        const score = scoreAt(i);
         if (score > best) { best = score; found = i; }
         else if (score === best) found = -1;
-        if (found < 0 && best === Number(hasLeft) + Number(hasRight)) break;
+        if (found < 0 && best === possible) break;
       }
+      if (atOffset && count === 1) return range(start, end);
       return found < 0 ? null : range(found, found + quote.length);
+    }
+
+    function hitTest(item, x, y) {
+      const r = locate(item);
+      if (!r) return false;
+      for (const rect of textRects(r)) {
+        if (rect.width && rect.height && x >= rect.left && x <= rect.right &&
+            y >= rect.top && y <= rect.bottom) return true;
+      }
+      return false;
     }
 
     function search(query, occurrence = 0) {
@@ -256,6 +270,6 @@
       return true;
     }
 
-    return { selection, paragraph, bookmark, locate, search, paint, reveal };
+    return { selection, paragraph, bookmark, locate, hitTest, search, paint, reveal };
   };
 })();

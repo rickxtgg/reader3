@@ -294,6 +294,22 @@ class LanTests(unittest.TestCase):
         self.tool(self.phone, "annotations/remove", mobile, id=mark["id"], version=updated["version"])
         self.assertEqual(self.tool(self.desktop, "annotations/list", desktop)["items"], [bookmark])
 
+    def test_notebook_observes_pc_directory_removal_before_mobile_shelf_refresh(self):
+        desktop, _ = self.tool_refs()
+        self.tool(self.desktop, "annotations/create", desktop, kind="bookmark",
+                  chapter_index=0, chapter_href="one.xhtml", quote="第一章", start=0, end=3)
+        self.assertEqual(self.tool(self.phone, "annotations/notebook", {})["total"], 1)
+
+        # 模拟另一进程更改配置，局域网服务尚未再次打开书架。
+        def reload_config():
+            self.server.CONFIG = {**self.server.CONFIG, "book_directories": []}
+            return self.server.CONFIG
+
+        with patch.object(self.server, "_current_config", reload_config):
+            snapshot = self.tool(self.phone, "annotations/notebook", {}, export=True)
+        self.assertEqual(snapshot["books"], [])
+        self.assertEqual(snapshot["items"], [])
+
     def test_same_name_copies_isolate_search_and_annotations_and_reject_private_paths(self):
         desktop, mobile = self.tool_refs()
         anchor = dict(kind="highlight", chapter_index=0, chapter_href="one.xhtml", quote="第一章", start=0, end=3)
@@ -430,6 +446,40 @@ class LanTests(unittest.TestCase):
         self.server.write_json_atomic(path, data)
         self.assertEqual(self.positions(self.phone, "b"), [])
         self.assertNotIn("data-handoff=", self.phone.get("/read/sample_data/0", params=params).text)
+
+    def test_warm_handoffs_notice_book_changes_without_another_shelf_request(self):
+        self.pair()
+        self.desktop.get("/")
+        self.assertEqual(self.desktop.post("/api/reading-position", json=self.position()).status_code, 200)
+        clients = (self.desktop, self.phone)
+        with patch.object(self.server, "load_book_cached", wraps=self.server.load_book_cached) as load:
+            for client in clients:
+                self.assertEqual(self.positions(client, "b")[0]["chapter_index"], 0)
+            load.assert_not_called()
+        path = self.shelf / "sample_data" / "book.json"
+        data = json.loads(path.read_bytes())
+        data["spine"].insert(0, {**data["spine"][0], "id": "new", "href": "new.xhtml"})
+        self.server.write_json_atomic(path, data)
+        for client in clients:
+            with self.subTest(service=client.base_url):
+                self.assertEqual(self.positions(client, "b")[0]["chapter_index"], 1)
+        data["spine"].pop()
+        self.server.write_json_atomic(path, data)
+        for client in clients:
+            self.assertEqual(self.positions(client, "b"), [])
+
+    def test_warm_handoffs_drop_an_unlisted_or_replaced_copy(self):
+        self.pair()
+        self.desktop.get("/")
+        self.assertEqual(self.desktop.post("/api/reading-position", json=self.position()).status_code, 200)
+        folder = self.shelf / "sample_data"
+        self.server.write_json_atomic(folder / "index.json", {"title": "新版", "chapters": 1, "progress_id": "c" * 32})
+        for client in (self.desktop, self.phone):
+            with self.subTest(service=client.base_url):
+                self.assertEqual(self.positions(client, "b"), [])
+        (folder / "index.json").unlink()
+        for client in (self.desktop, self.phone):
+            self.assertEqual(self.positions(client, "b"), [])
 
     def test_reading_positions_keep_one_latest_record_per_browser_and_bound_history(self):
         limit = self.server.reading_positions.MAX_DEVICES

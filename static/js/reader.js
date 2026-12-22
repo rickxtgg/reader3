@@ -614,6 +614,7 @@ function initTTSParagraphs(doPreload = true) {
         pendingResumeParagraph = null;
         if (Number.isSafeInteger(target) && target >= 0 && target < ttsParagraphs.length) {
             ttsCurrentIndex = target;
+            requestedStart = { index: target, autoAdvance: false };
             highlightParagraph(target, 'locate');
             updateTTSProgress();
             updateTTSStatus('已定位到上次朗读位置');
@@ -733,6 +734,16 @@ async function resumeFromLastProgress() {
         }
         const savedChapter = data.chapter_index;
         const savedPara = data.paragraph_index ?? 0;
+        if (savedChapter === CHAPTER_INDEX && ttsParagraphs.length && savedPara >= ttsParagraphs.length) {
+            showMessage('warn', '保存的段落已不存在，请重新选择朗读起点');
+            return;
+        }
+        // 定位到上次进度时丢弃旧音频和暂停选段。清理期间的新操作优先。
+        const restoring = ++playbackRevision;
+        await ensurePlaybackStopped();
+        if (restoring !== playbackRevision) return;
+        showPlaybackFailure(null);
+        requestedStart = null;
         if (savedChapter === CHAPTER_INDEX) {
             pendingResumeParagraph = savedPara;
             initTTSParagraphs(false);
@@ -1705,6 +1716,8 @@ async function cacheAudio(index, blob, cacheKey) {
         });
 
         if (!response.ok) throw new Error('HTTP ' + response.status);
+        // 超过单条容量时服务端仍返回成功，但未写入音频。
+        if ((await response.json()).cached === false) return;
         knownMissingKeys.delete(cacheKey);
         console.log('[TTS Cache] 已保存缓存 idx=', index);
     } catch (e) {
@@ -1797,7 +1810,7 @@ async function startSegmentMonitor() {
     try {
         while (ttsIsPlaying && globalAudioContext) {
             const ctx = globalAudioContext;
-            if (ctx.state === 'suspended') {
+            if (ttsIsPaused || ctx.state === 'suspended') {
                 await new Promise(r => setTimeout(r, 80));
                 continue;
             }
@@ -1902,11 +1915,18 @@ async function startGlobalPlayer() {
     globalPlayerRunning = true;
     globalChunkCount = 0;
 
-    const ctx = getGlobalAudioContext();
-    if (ctx.state === 'suspended') {
-        console.log('[Global Player] AudioContext suspended，正在resume...');
-        await ctx.resume();
-        if (globalAudioContext !== ctx || !ttsIsPlaying) return;
+    let ctx;
+    try {
+        ctx = getGlobalAudioContext();
+        if (ctx.state === 'suspended') {
+            await ctx.resume();
+            if (globalAudioContext !== ctx || !ttsIsPlaying) return;
+        }
+    } catch {
+        if (ttsIsPlaying && (!ctx || globalAudioContext === ctx)) {
+            stopForFailure(new Error('TTS_DECODE_ERROR:播放失败'), globalPlayQueue[0]?.index ?? ttsCurrentIndex);
+        }
+        return;
     }
 
     globalNextPlayTime = ctx.currentTime;
@@ -2670,7 +2690,7 @@ function showPlaybackFailure(issue) {
     document.getElementById('btn-tts').setAttribute('aria-expanded', 'true');
 }
 
-function stopForFailure(error, index) {
+function stopForFailure(error, index, fromShelf = false) {
     const revision = ++playbackRevision;
     const expired = pairingExpired(error) && !!window.Reader?.serverTtsConfig?.lan;
     // 清理函数会等待播放队列退出，因此不能在队列里等待清理完成。
@@ -2678,7 +2698,7 @@ function stopForFailure(error, index) {
         if (revision !== playbackRevision) return;
         if (index !== null) ttsCurrentIndex = index;
         updateTTSProgress();
-        showPlaybackFailure({ index, expired });
+        showPlaybackFailure({ index, expired, fromShelf });
         handleTTSError(error, index);
     });
 }
@@ -2702,7 +2722,7 @@ async function retrySpeech() {
         if (!response.ok || !response.redirected) {
             return showMessage('warn', '配对未成功，请核对电脑上的配对码，稍后重试');
         }
-        showPlaybackFailure({ index: issue.index, expired: false });
+        showPlaybackFailure({ ...issue, expired: false });
         updateTTSStatus('已重新连接，轻触播放继续朗读');
         document.getElementById('tts-problem').textContent = issue.index === null
             ? '已重新连接' : '已连接 · 第 ' + (issue.index + 1) + ' 段';
@@ -2765,7 +2785,8 @@ async function ttsPlay(forceRestart = false, manualStartIndex = null, autoAdvanc
         manualStartIndex = playbackFailure?.index ?? requestedStart?.index ?? null;
         autoAdvance ||= requestedStart?.autoAdvance ?? false;
     }
-    requestedStart = { index: manualStartIndex, autoAdvance };
+    const fromShelf = manualStartIndex === null && !!(playbackFailure?.fromShelf || requestedStart?.fromShelf);
+    requestedStart = { index: manualStartIndex, autoAdvance, fromShelf };
     showPlaybackFailure(null);
     const revision = ++playbackRevision;
     // 手动跳段和释放旧音频属于同一次操作。等待期间的停止或新选段优先。
@@ -2791,7 +2812,7 @@ async function ttsPlay(forceRestart = false, manualStartIndex = null, autoAdvanc
 
     // 指定起点或恢复暂停播放时保留用户选择，普通播放仍遵循跳章设置。
     const manualStart = Number.isInteger(manualStartIndex) && manualStartIndex >= 0;
-    if (!manualStart && !ttsIsPaused && shouldSkipCurrentChapter()) {
+    if (!manualStart && !fromShelf && !ttsIsPaused && shouldSkipCurrentChapter()) {
         if (ttsAutoAdvance && CHAPTER_INDEX < TOTAL_CHAPTERS - 1) {
             updateTTSStatus('跳过当前章节，跳转下一章...');
             scheduleNextChapter();
@@ -2805,7 +2826,7 @@ async function ttsPlay(forceRestart = false, manualStartIndex = null, autoAdvanc
     }
 
     // 无段落则尝试自动翻页
-    if (ttsParagraphs.length === 0) {
+    if (!fromShelf && ttsParagraphs.length === 0) {
         updateTTSStatus('未找到可朗读的正文段落');
         if (ttsAutoAdvance && CHAPTER_INDEX < TOTAL_CHAPTERS - 1) {
             updateTTSStatus('本章无正文段落，正在跳转下一章...');
@@ -2817,7 +2838,12 @@ async function ttsPlay(forceRestart = false, manualStartIndex = null, autoAdvanc
     // 如果有暂停的音频，继续播放（除非 forceRestart）
     if (!forceRestart && ttsIsPaused) {
         console.log('[TTS] 恢复播放');
-        if (globalAudioContext) await globalAudioContext.resume();
+        try {
+            if (globalAudioContext) await globalAudioContext.resume();
+        } catch {
+            if (revision === playbackRevision) updateTTSStatus('音频启动失败，请再次轻触播放');
+            return;
+        }
         if (revision !== playbackRevision) return;
         ttsIsPaused = false;
 
@@ -2863,13 +2889,16 @@ async function ttsPlay(forceRestart = false, manualStartIndex = null, autoAdvanc
             const resp = await fetch('/api/progress?' + progressQuery(), { signal: playbackController.signal });
             if (revision !== playbackRevision) return;
             if (resp.status === 401 && window.Reader?.serverTtsConfig?.lan) {
-                stopForFailure(new Error('LAN_PAIRING_EXPIRED:配对已过期'), null);
+                stopForFailure(new Error('LAN_PAIRING_EXPIRED:配对已过期'), null, fromShelf);
                 return;
             }
             if (!resp.ok) throw new Error('HTTP ' + resp.status);
             const progress = await resp.json();
             if (revision !== playbackRevision) return;
-            if (canResume(progress) && progress.chapter_index === CHAPTER_INDEX && progress.paragraph_index > 0) {
+            if (fromShelf) {
+                startIndex = shelfStartIndex(progress);
+                if (startIndex === null) return;
+            } else if (canResume(progress) && progress.chapter_index === CHAPTER_INDEX && progress.paragraph_index > 0) {
                 startIndex = progress.paragraph_index;
                 if (startIndex >= ttsParagraphs.length) {
                     updateTTSStatus('保存的段落已不存在，请重新选择朗读起点');
@@ -2878,7 +2907,7 @@ async function ttsPlay(forceRestart = false, manualStartIndex = null, autoAdvanc
                 updateTTSStatus('从第 ' + (startIndex + 1) + ' 段继续朗读...');
             }
         } catch (e) {
-            if (revision === playbackRevision) stopForFailure(e, null);
+            if (revision === playbackRevision) stopForFailure(e, null, fromShelf);
             return;
         }
     }
@@ -2997,6 +3026,9 @@ async function releasePlayback() {
 function ensurePlaybackStopped() {
     if (!ttsStopping) {
         ttsStopping = releasePlayback().finally(() => { ttsStopping = null; });
+    } else if (globalAudioContext) {
+        // 跳段时可能已经在触摸事件中解锁了新上下文，旧的清理任务只会关闭旧上下文。
+        return Promise.all([ttsStopping, stopGlobalPlayer()]);
     }
     return ttsStopping;
 }
@@ -3077,23 +3109,29 @@ async function checkAutoPlay() {
     const position = await initialProgress;
     if (revision !== playbackRevision) return;
     if (position?.expired) {
-        stopForFailure(new Error('LAN_PAIRING_EXPIRED:配对已过期'), null);
+        stopForFailure(new Error('LAN_PAIRING_EXPIRED:配对已过期'), null, true);
         return;
     }
+    const para = shelfStartIndex(position);
+    if (para !== null) return ttsPlay(true, para, true);
+}
+
+// 从书架续听及重新配对后的重试都必须按服务端最新章节定位。
+function shelfStartIndex(position) {
     if (!canResume(position)) {
         updateTTSStatus('未找到有效进度，请选择朗读起点');
-        return;
+        return null;
     }
     const para = position.paragraph_index ?? 0;
     if (position.chapter_index !== CHAPTER_INDEX) {
         window.location.replace(bookReadUrl(position.chapter_index, { resume: '1', para, listen: '1' }));
-        return;
+        return null;
     }
     if (para >= ttsParagraphs.length) {
         updateTTSStatus('保存的段落已不存在，请重新选择朗读起点');
-        return;
+        return null;
     }
-    return ttsPlay(true, para, true);
+    return para;
 }
 
 document.addEventListener('DOMContentLoaded', () => { checkAutoPlay(); }, { once: true });
@@ -3151,7 +3189,10 @@ function showPageTurnEffect(direction) {
 
 // 翻页导航函数
 let turningChapter = false;
-window.addEventListener('pagehide', () => { turningChapter = false; });
+window.addEventListener('pagehide', () => {
+    if (!turningChapter) window.ttsStop?.();
+    turningChapter = false;
+});
 
 function turnChapter(url, direction, event) {
     if (!url || (event && (event.defaultPrevented || event.button !== 0 ||
@@ -3159,6 +3200,7 @@ function turnChapter(url, direction, event) {
     event?.preventDefault();
     if (turningChapter) return;
     turningChapter = true;
+    window.ttsStop?.();
     window.ReadingPosition?.prepareNavigation?.(url);
     if (!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) showPageTurnEffect(direction);
     window.location.href = url;

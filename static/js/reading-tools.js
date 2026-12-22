@@ -24,7 +24,7 @@
   const shareHint = '已保存到电脑，已配对设备可查看';
   const pageSize = 40;
   let view, items = [], current = null, editing, selected;
-  let searchPage = null, searched = 0, loaded = 0, saving = false, fullList = false;
+  let searchPage = null, searched = 0, loaded = 0, saving = false, fullList = false, refreshing = false;
 
   async function api(path, values = {}, signal) {
     let res;
@@ -158,8 +158,8 @@
   pager.lastElementChild.onclick = () => search(searchPage.query, searchPage.offset + pageSize);
 
   function renderItems() {
-    if (!panel.open || view === 'search') return;
-    exportBook.disabled = !fullList || items.length === 0;
+    if (!panel.open || view === 'search' || !fullList) return;
+    exportBook.disabled = items.length === 0;
     const isBookmark = view === 'bookmark';
     const query = isBookmark ? '' : filter.value.toLowerCase().trim();
     const rows = items.filter(row => row.kind === view && (!query ||
@@ -182,7 +182,9 @@
 
   async function refresh(full) {
     const ticket = ++loaded;
+    refreshing = true;
     fullList = false;
+    addBookmark.disabled = true;
     exportBook.disabled = true;
     try {
       const { items: rows } = await api('annotations/list', full ? {} : { chapter_index: chapter });
@@ -201,6 +203,8 @@
         message(error.message, true);
         empty('暂时无法加载', '请重新打开阅读工具再试');
       } else if (full) window.showMessage('warn', error.message);
+    } finally {
+      if (ticket === loaded) refreshing = false;
     }
   }
 
@@ -317,11 +321,12 @@
   if (window.ResizeObserver) new ResizeObserver(() => { if (!matchBar.hidden) placeMatchBar(); }).observe(main);
 
   const pending = TextJump.take(book.progress_key, chapter);
-  const initial = refresh(Boolean(pending?.id));
+  let locatingMark = Boolean(pending?.id);
+  const initial = refresh(locatingMark);
   if (pending) {
     // 等待图片和字体完成排版。主动滚动后不再抢走当前位置。
     const controller = new AbortController();
-    const cancel = () => controller.abort();
+    const cancel = () => { locatingMark = false; controller.abort(); };
     for (const type of ['wheel', 'pointerdown', 'touchmove', 'keydown']) {
       document.addEventListener(type, cancel, { passive: true, signal: controller.signal });
     }
@@ -332,10 +337,12 @@
       reveal(pending, rows?.find(row => row.id === pending.id));
     }, { once: true });
   }
-  window.addEventListener('pageshow', event => { if (event.persisted) refresh(panel.open); });
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && !saving) refresh(panel.open);
-  });
+  // 切回标签页时，不能用只含本章划线的请求作废正在定位书签的全书请求。
+  function refreshVisible() {
+    if (!document.hidden && !saving && !locatingMark) refresh(panel.open);
+  }
+  window.addEventListener('pageshow', event => { if (event.persisted) refreshVisible(); });
+  document.addEventListener('visibilitychange', refreshVisible);
 
   function draft(kind, anchor) {
     const range = main.scrollHeight - main.clientHeight;
@@ -348,11 +355,17 @@
   }
 
   function remember(item, removed = false) {
-    loaded++;
+    // 写入先于列表请求返回时，旧快照可能缺少本次写入，重新获取完整的当前视图。
+    if (refreshing) refresh(panel.open && view !== 'search');
     items = items.filter(row => item.id !== row.id);
     if (!removed) items.unshift(item);
     repaint();
     renderItems();
+  }
+
+  function finishSaving() {
+    saving = false;
+    addBookmark.disabled = !fullList;
   }
 
   addBookmark.onclick = async () => {
@@ -371,8 +384,7 @@
       if (panel.open) message(error.message, true);
       else window.showMessage('warn', error.message);
     } finally {
-      saving = false;
-      addBookmark.disabled = false;
+      finishSaving();
     }
   };
 
@@ -446,7 +458,7 @@
     } catch (error) {
       markError.textContent = error.message;
     } finally {
-      saving = false;
+      finishSaving();
       controls.forEach(control => { control.disabled = false; });
     }
   }
@@ -475,7 +487,7 @@
       remember(await api('annotations/create', data));
       window.showMessage('success', shareHint);
     } catch (error) { window.showMessage('warn', error.message); }
-    finally { saving = false; }
+    finally { finishSaving(); }
   }
   byId('note-paragraph').onclick = () => {
     const node = window.ttsParagraphs?.[window.selectedParagraphIndex]?.node;
@@ -531,10 +543,7 @@
         event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     for (const row of items) {
       if (row.kind !== 'highlight' || row.chapter_index !== chapter) continue;
-      const range = anchors.locate(row);
-      if (range && Array.from(range.getClientRects()).some(rect =>
-        event.clientX >= rect.left && event.clientX <= rect.right &&
-        event.clientY >= rect.top && event.clientY <= rect.bottom)) {
+      if (anchors.hitTest(row, event.clientX, event.clientY)) {
         event.stopImmediatePropagation();
         clearMatch();
         openEditor(row);

@@ -40,7 +40,7 @@ function setup(...children) {
           const a = this.startContainer, b = this.endContainer;
           const top = a.top + Math.floor(this.startOffset / a.line) * 20;
           const bottom = b.top + Math.ceil(this.endOffset / b.line) * 20;
-          return { top, bottom, left: 60, width: 42, height: bottom - top };
+          return { top, bottom, left: 60, right: 102, width: 42, height: bottom - top };
         },
         getClientRects() { return [this.getBoundingClientRect()]; },
       }),
@@ -102,6 +102,24 @@ test('changed chapter offsets require unambiguous matching context', () => {
   assert.equal(anchors.locate({ ...item, prefix: '雨。' }), null);
   assert.equal(anchors.locate({ ...item, quote: '已删除' }), null);
   assert.equal(anchors.locate({ ...item, quote: '' }), null);
+});
+
+test('a repeated quote inserted at the old offset cannot override matching context', () => {
+  const p = text('小雨。再见。大雨。再见。');
+  const { anchors } = setup(p);
+  const item = { start: 3, end: 5, quote: '再见', prefix: '大雨。', suffix: '。' };
+  checkRange(anchors.locate(item), p, 9, p, 11);
+  checkRange(anchors.locate({ ...item, prefix: '小雨。' }), p, 3, p, 5);
+  assert.equal(anchors.locate({ ...item, prefix: '暴雨。' }), null);
+});
+
+test('clicks between paragraphs are outside the highlighted text', () => {
+  const first = text('清晨', 100), second = text('薄雾', 180);
+  const { anchors, select } = setup(element(first), element(second));
+  const item = select(first, 1, second, 2);
+  assert.equal(anchors.hitTest(item, 70, 140), false);
+  assert.equal(anchors.hitTest(item, 70, 110), true);
+  assert.equal(anchors.hitTest(item, 70, 190), true);
 });
 
 test('full-text search ignores whitespace and ASCII case, matches literal punctuation, and counts non-overlapping hits', () => {

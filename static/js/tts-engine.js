@@ -300,10 +300,11 @@
 
   function startPreloadQueue(texts) {
     if (cacheDisabled()) return;
+    // 已投递的旧消息可能在新队列启动后才送达，按 Worker 实例隔离两章。
+    stopPreloadQueue();
     const worker = ensurePreloadWorker();
     const params = currentParams();
     const tasks = (texts || []).map((t, i) => ({ id: i, text: t }));
-    preloadBatch++;
     preloadCache.clear();
     try { worker.postMessage({ type: 'start', tasks, ttsParams: params }); } catch {}
   }
@@ -364,19 +365,38 @@
     return Number.isSafeInteger(value) && value >= 0;
   }
 
-  try {
-    const saved = localStorage.getItem('TTS_PRELOAD_LIMITS');
-    if (saved) {
-      const obj = JSON.parse(saved);
-      if (obj && validLimit(obj.maxItems) && validLimit(obj.maxTotalMB)) preloadLimits = obj;
-    }
-  } catch {}
+  const limitKey = 'TTS_PRELOAD_LIMITS';
+  function readPreloadLimits() {
+    try {
+      const obj = JSON.parse(localStorage.getItem(limitKey));
+      if (!obj || !validLimit(obj.maxItems) || !validLimit(obj.maxTotalMB)) return false;
+      preloadLimits = { maxItems: obj.maxItems, maxTotalMB: obj.maxTotalMB };
+      return true;
+    } catch { return false; }
+  }
+  readPreloadLimits();
+
+  // IndexedDB 由同源标签页共享。发起修改的页面负责清理磁盘，其余页面同步限制和内存。
+  function syncPreloadLimits() {
+    if (!readPreloadLimits()) return;
+    if (cacheDisabled()) {
+      stopPreloadQueue();
+      clearPreloadCache();
+    } else trimMemory();
+    window.updatePreloadLimitsUI?.();
+  }
+  window.addEventListener?.('storage', event => {
+    if (event.key === limitKey) syncPreloadLimits();
+  });
+  window.addEventListener?.('pageshow', event => {
+    if (event.persisted) syncPreloadLimits();
+  });
 
   function setPreloadLimits({ maxItems = preloadLimits.maxItems, maxTotalMB = preloadLimits.maxTotalMB } = {}) {
     if (!validLimit(maxItems) || !validLimit(maxTotalMB)) return false;
     preloadLimits = { maxItems, maxTotalMB };
     try {
-      localStorage.setItem('TTS_PRELOAD_LIMITS', JSON.stringify(preloadLimits));
+      localStorage.setItem(limitKey, JSON.stringify(preloadLimits));
       return true;
     } catch { return null; } // 本页仍可使用，刷新后无法保留
   }

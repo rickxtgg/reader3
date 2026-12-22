@@ -171,6 +171,18 @@ test('only explicit TOC destinations record same-page and cross-chapter anchors'
   assert.equal(saved().scroll, 0.2);
 });
 
+test('returning from the back-forward cache still allows a new TOC choice', () => {
+  const storage = new Map();
+  const view = page(storage, 'shelf');
+  view.events.pagehide();
+  view.events.pageshow({ persisted: true });
+  click(view, '#section', true);
+  view.context.location.hash = '#section';
+  view.main.scrollTop = 100;
+  view.events.timer();
+  assert.equal(JSON.parse(storage.get(view.key)).scroll, 0.25);
+});
+
 test('narration scrolling preserves a pending manual position until the user takes over', () => {
   for (const action of ['wheel', 'touchmove', 'pointerdown', 'keydown']) {
     const storage = new Map();

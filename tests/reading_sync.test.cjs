@@ -204,6 +204,40 @@ test('a handoff in a background tab only takes effect on first display', () => {
   assert.equal(view.main.scrollTop, 500);
 });
 
+test('a chapter loaded while hidden is confirmed once on display, unless the page was left', () => {
+  for (const abandoned of [false, true]) {
+    const source = reader();
+    source.page.ReadingPosition.prepareNavigation('/read/sample/2?dir=alias');
+    const next = reader({ tab: source.tab, storage: source.storage });
+    next.main.scrollHeight = next.main.clientHeight;
+    next.page.document.visibilityState = 'hidden';
+    next.events.pageshow({ persisted: false });
+    assert.equal(next.saved(), null);
+    if (abandoned) next.events.pagehide();
+    next.page.document.visibilityState = 'visible';
+    next.events.visibilitychange();
+    next.events.visibilitychange();
+    assert.equal(next.calls.length, abandoned ? 0 : 1);
+    if (!abandoned) assert.equal(next.saved().scroll, 0);
+  }
+});
+
+test('a delayed sync failure cannot show a warning after a newer save succeeded', async () => {
+  const view = reader();
+  const requests = [];
+  view.page.fetch = () => new Promise(resolve => requests.push(resolve));
+  for (const y of [100, 200]) {
+    view.scroll(y);
+    view.flush();
+  }
+  requests[1]({ ok: true });
+  await new Promise(resolve => setImmediate(resolve));
+  requests[0]({ ok: false, status: 409 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.saved().scroll, 0.2);
+  assert.deepEqual(view.messages, []);
+});
+
 test('background changes and narrated scrolling never displace an earlier manual scroll', () => {
   const view = reader({ ua: 'Macintosh Safari', touches: 5 });
   view.scroll(276);
