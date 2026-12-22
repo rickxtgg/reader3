@@ -1,0 +1,63 @@
+<form id="notebook-filters" role="search">
+    <label class="notebook-search">
+        {{ icon('search') }}
+        <input id="notebook-query" type="search" autocomplete="off" maxlength="200"
+               aria-label="搜索笔记本" placeholder="搜索摘录、笔记、书名或章节">
+    </label>
+    <select id="notebook-book" aria-label="按书籍筛选">
+        <option value="">全部书籍</option>
+    </select>
+    <div role="group" aria-label="按类型筛选" id="notebook-kinds">
+        <button type="button" data-kind="all" aria-pressed="true">全部</button>
+        <button type="button" data-kind="note" aria-pressed="false">有笔记</button>
+        <button type="button" data-kind="highlight" aria-pressed="false">划线</button>
+        <button type="button" data-kind="bookmark" aria-pressed="false">书签</button>
+    </div>
+</form>
+<div class="notebook-summary">
+    <span id="notebook-count" role="status"></span>
+    <button id="notebook-export" title="将全部筛选结果导出为 Markdown" disabled>{{ icon('download') }}导出 Markdown</button>
+</div>
+<div id="notebook-results" aria-label="笔记本结果" tabindex="-1"></div>
+<div id="notebook-pager" hidden>
+    <button aria-label="上一页笔记">{{ icon('arrow') }}上一页</button>
+    <span></span>
+    <button aria-label="下一页笔记">下一页{{ icon('arrow') }}</button>
+</div>
+<template id="notebook-row">
+    <article>
+        <div class="entry-heading">
+            <span class="entry-kind"></span>
+            <span class="entry-book"></span>
+            <time></time>
+        </div>
+        <blockquote></blockquote>
+        <div class="entry-note"></div>
+        <div class="entry-actions">
+            <span class="entry-chapter"></span>
+            <button class="entry-more" aria-expanded="false" hidden>展开</button>
+            <button class="entry-jump">回到原文{{ icon('arrow') }}</button>
+        </div>
+        <small class="entry-error" role="status"></small>
+    </article>
+</template>
+<template id="notebook-empty">
+    <div class="notebook-empty">
+        <div>{{ icon('notebook') }}</div>
+        <strong></strong>
+        <p></p>
+        <button class="outline" hidden></button>
+    </div>
+</template>
+{% if not lan %}
+<details id="notes-backup">
+    <summary>备份与恢复</summary>
+    <p>JSON 备份包含所有书的书签、划线和笔记，包括已移出书库的记录。恢复时按原书库路径匹配，只补充缺失记录。</p>
+    <div>
+        <button class="outline" id="backup-download">{{ icon('download') }}下载备份</button>
+        <button class="outline" id="backup-choose">{{ icon('folder') }}从备份恢复</button>
+        <input type="file" id="backup-file" accept=".json,application/json" hidden>
+    </div>
+    <small role="status" id="backup-status"></small>
+</details>
+{% endif %}

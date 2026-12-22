@@ -7,14 +7,14 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from book_index_utils import file_lock, file_version, write_json_atomic
 from reader3 import Book
 from reading_positions import Ratio, book_key
 
 
-_ID = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
+RecordID = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 _Color = Literal["yellow", "green", "blue", "pink"]
 _Note = Annotated[str, Field(max_length=5000)]
 _MAX_SAFE_INT = 9_007_199_254_740_991
@@ -62,7 +62,7 @@ class Create(BookRef, _Anchor):
 
 
 class _Identity(_Model):
-    id: _ID
+    id: RecordID
     version: int = Field(ge=1, le=_MAX_SAFE_INT)
 
 
@@ -83,21 +83,26 @@ class _Item(_Anchor, _Identity):
     updated_at: float = Field(ge=0, allow_inf_nan=False)
 
 
-_records = TypeAdapter(dict[_ID, list[_Item]])
-
-
-@lru_cache(maxsize=1)
-def _snapshot(path: Path, version: tuple):
-    # 版本包含文件标识和修改时间，另一进程原子替换后自动失效。
-    records = _records.validate_json(path.read_bytes())
+def _unique_ids(records):
     for rows in records.values():
         if len({row.id for row in rows}) != len(rows):
             raise ValueError("记录编号重复")
     return records
 
 
+Records = Annotated[dict[RecordID, list[_Item]], AfterValidator(_unique_ids)]
+_records = TypeAdapter(Records)
+
+
+@lru_cache(maxsize=1)
+def _snapshot(path: Path, version: tuple):
+    # 版本包含文件标识和修改时间，另一进程原子替换后自动失效。
+    return _records.validate_json(path.read_bytes())
+
+
 @contextmanager
-def _locked(path: Path):
+def locked_records(path: Path):
+    """锁内读取完整快照。所有写入方复制受影响的列表，避免改动缓存。"""
     try:
         with file_lock(path):
             try:
@@ -111,6 +116,11 @@ def _locked(path: Path):
         raise HTTPException(503, "书签和笔记暂时无法读写，请稍后重试") from exc
 
 
+def save_records(path: Path, records: Records):
+    """在 locked_records 的临界区内一次性提交所有书的变更。"""
+    write_json_atomic(path, _records.dump_python(records, mode="json"))
+
+
 def _write(path, records, key, rows):
     # 保持快照只读。即使磁盘写入失败，也不会让未保存的记录出现在下一次读取中。
     updated = records.copy()
@@ -118,7 +128,7 @@ def _write(path, records, key, rows):
         updated[key] = rows
     else:
         del updated[key]
-    write_json_atomic(path, _records.dump_python(updated, mode="json"))
+    save_records(path, updated)
 
 
 def _chapter(book: Book, anchor: _Anchor, moved=None) -> int | None:
@@ -150,7 +160,7 @@ def _public(book, row, index):
 
 
 def list_items(path: Path, storage_key: str, book: Book, chapter_index: int | None = None) -> list[dict]:
-    with _locked(path) as records:
+    with locked_records(path) as records:
         rows = records.get(book_key(storage_key), [])
     result = []
     moved = {}
@@ -163,18 +173,23 @@ def list_items(path: Path, storage_key: str, book: Book, chapter_index: int | No
     return result
 
 
+def selection_key(anchor: _Anchor):
+    # 带摘录的标记由原文位置确定。无文字的图片书签须区分滚动比例。
+    return (anchor.kind, anchor.chapter_href, anchor.start, anchor.end, anchor.quote,
+            None if anchor.quote else anchor.scroll)
+
+
 def create(path: Path, storage_key: str, book: Book, data: Create) -> dict:
     index = _chapter(book, data)
     if index is None:
         raise HTTPException(409, "章节已变更，请重新打开书籍")
     key = book_key(storage_key)
-    with _locked(path) as records:
+    with locked_records(path) as records:
         rows = records.get(key, [])
+        selection = selection_key(data)
         for row in rows:
             # 重试和重复点击均返回现有记录，不回滚其他设备编辑过的笔记。
-            if (row.kind == data.kind and row.chapter_href == data.chapter_href
-                    and row.start == data.start and row.end == data.end and row.quote == data.quote
-                    and (row.quote or row.scroll == data.scroll) and _chapter(book, row) == index):
+            if selection_key(row) == selection and _chapter(book, row) == index:
                 return _public(book, row, index)
         fields = data.model_dump(include=set(_Anchor.model_fields))
         fields["chapter_index"] = index
@@ -195,7 +210,7 @@ def _find(rows, data):
 
 def edit(path: Path, storage_key: str, book: Book, data: Edit) -> dict:
     key = book_key(storage_key)
-    with _locked(path) as records:
+    with locked_records(path) as records:
         rows = records.get(key, []).copy()
         row = rows.pop(_find(rows, data))
         if row.version == _MAX_SAFE_INT:
@@ -209,7 +224,7 @@ def edit(path: Path, storage_key: str, book: Book, data: Edit) -> dict:
 
 def remove(path: Path, storage_key: str, data: Remove) -> dict:
     key = book_key(storage_key)
-    with _locked(path) as records:
+    with locked_records(path) as records:
         rows = records.get(key, []).copy()
         rows.pop(_find(rows, data))
         _write(path, records, key, rows)

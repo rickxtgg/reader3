@@ -22,7 +22,10 @@
         <span></span>
         <button aria-label="下一页搜索结果">下一页{{ icon('arrow') }}</button>
     </footer>
-    <footer id="study-sharing" hidden>书签、划线与笔记保存在电脑上，已配对设备可查看和编辑。</footer>
+    <footer id="study-sharing" hidden>
+        <span>书签、划线与笔记保存在电脑上，已配对设备可查看和编辑。</span>
+        <button id="export-book-notes" title="导出本书全部书签、划线与笔记为 Markdown" disabled>导出本书笔记</button>
+    </footer>
 </dialog>
 
 <template id="study-row">

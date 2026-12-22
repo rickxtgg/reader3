@@ -16,6 +16,7 @@
   const noteText = byId('note-text');
   const markError = byId('editor-error');
   const addBookmark = byId('add-bookmark');
+  const exportBook = byId('export-book-notes');
   const chapter = Number(main.dataset.chapterIndex);
   const book = {
     book_id: main.dataset.bookId, directory: main.dataset.bookDir, progress_key: main.dataset.progressKey,
@@ -23,7 +24,7 @@
   const shareHint = '已保存到电脑，已配对设备可查看';
   const pageSize = 40;
   let view, items = [], current = null, editing, selected;
-  let searchPage = null, searched = 0, loaded = 0, saving = false;
+  let searchPage = null, searched = 0, loaded = 0, saving = false, fullList = false;
 
   async function api(path, values = {}, signal) {
     let res;
@@ -158,6 +159,7 @@
 
   function renderItems() {
     if (!panel.open || view === 'search') return;
+    exportBook.disabled = !fullList || items.length === 0;
     const isBookmark = view === 'bookmark';
     const query = isBookmark ? '' : filter.value.toLowerCase().trim();
     const rows = items.filter(row => row.kind === view && (!query ||
@@ -180,10 +182,13 @@
 
   async function refresh(full) {
     const ticket = ++loaded;
+    fullList = false;
+    exportBook.disabled = true;
     try {
       const { items: rows } = await api('annotations/list', full ? {} : { chapter_index: chapter });
       if (ticket !== loaded) return;
       items = rows;
+      fullList = full;
       repaint();
       if (full) {
         addBookmark.disabled = saving;
@@ -228,6 +233,14 @@
     btn.onclick = () => showPanel(btn.dataset.view);
   });
   byId('open-marks').onclick = () => showPanel('bookmark');
+  exportBook.onclick = () => {
+    // 两个分类共用全书列表。导出时始终包括书签和划线，不受当前筛选影响。
+    const key = book.progress_key;
+    NotesMarkdown.download({
+      books: [{ key, title: document.title, author: main.dataset.bookAuthor }],
+      items: items.map(row => ({ ...row, book: key })),
+    });
+  };
   byId('find-book').onclick = () => showPanel('search');
   panel.querySelector('[data-dismiss]').onclick = () => panel.close();
   panel.addEventListener('click', event => {
@@ -235,7 +248,6 @@
   });
 
   // 跨章只在当前标签页暂存一次定位信息。搜索词、笔记和摘录不写入 URL。
-  const jumpKey = 'reader3_text_jump';
   let lastMatch;
   function jumpTo(row) {
     const target = {
@@ -250,7 +262,7 @@
       target.index = searchPage.results.indexOf(row);
     }
     if (target.chapter !== chapter) {
-      try { sessionStorage.setItem(jumpKey, JSON.stringify(target)); }
+      try { TextJump.save(target); }
       catch { message('浏览器禁用了临时存储，无法跨章定位', true); return; }
       window.location.href = bookReadUrl(target.chapter, { locate: target.created });
       return;
@@ -304,21 +316,7 @@
   matchBar.querySelector('[data-dismiss]').onclick = clearMatch;
   if (window.ResizeObserver) new ResizeObserver(() => { if (!matchBar.hidden) placeMatchBar(); }).observe(main);
 
-  function pendingJump() {
-    const url = new URL(location.href);
-    const stamp = url.searchParams.get('locate');
-    if (!stamp) return;
-    url.searchParams.delete('locate');
-    try {
-      history.replaceState(history.state, '', url);
-      const data = JSON.parse(sessionStorage.getItem(jumpKey));
-      if (String(data?.created) !== stamp || data.book !== book.progress_key ||
-          data.chapter !== chapter || Date.now() - data.created > 60000) return;
-      sessionStorage.removeItem(jumpKey);
-      return data;
-    } catch {}
-  }
-  const pending = pendingJump();
+  const pending = TextJump.take(book.progress_key, chapter);
   const initial = refresh(Boolean(pending?.id));
   if (pending) {
     // 等待图片和字体完成排版。主动滚动后不再抢走当前位置。

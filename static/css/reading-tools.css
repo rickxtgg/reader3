@@ -131,6 +131,8 @@
 .study-empty svg { height: 26px; width: 26px; }
 #reading-tools footer { border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); padding-block: 12px; }
 #study-pager button { color: var(--accent); padding: 0 4px; }
+#study-sharing { gap: 12px; }
+#export-book-notes { color: var(--accent); background: var(--soft); flex: none; padding-inline: 10px; }
 #study-pager .icon { width: 16px; }
 
 #mark-editor { width: min(460px, calc(100vw - 24px)); max-height: 94dvh; border-radius: 18px; padding: 18px 22px 22px; }

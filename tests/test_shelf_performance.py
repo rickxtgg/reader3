@@ -54,6 +54,25 @@ class ShelfPerformanceTests(unittest.TestCase):
             cards = self.server.scan_all_books()
         return cards, reads
 
+    def test_notebook_scan_never_parses_legacy_cover_or_listening_text_even_when_cold(self):
+        folder = self.publish()
+        for image in ("front.jpg", "selected.jpg"):
+            (folder / "images" / image).write_bytes(b"jpg")
+        self.progress[folder.name] = {"chapter_index": 0}
+        load = json.load
+
+        def track(file, *args, **kwargs):
+            self.assertNotEqual(Path(file.name).name, "book.json")
+            return load(file, *args, **kwargs)
+
+        with patch.object(json, "load", track):
+            books = self.server.notebook_shelf()
+        self.assertEqual(len(books), 1)
+        card = self.server.scan_all_books()[0]
+        self.assertEqual(books[0], {k: card[k] for k in ("id", "location", "progress_key", "title", "author")})
+        self.assertEqual(card["cover"], "selected.jpg")
+        self.assertEqual(card["progress"]["chapter_index"], 0)
+
     def test_repeated_scan_reuses_only_metadata_and_reads_the_global_index_once(self):
         names = [f"example{i}_data" for i in range(20)]
         self.server.write_json_atomic(self.index, [dict(directory=str(self.shelf), id=n) for n in names])

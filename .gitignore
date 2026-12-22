@@ -19,6 +19,8 @@ wheels/
 /reading_positions.json.lock
 /annotations.json
 /annotations.json.lock
+reader3-annotations*.json
+读书笔记*.md
 /.annotations.json.*
 /books_index.json
 /books_index.json.bak

@@ -272,7 +272,7 @@ def create_app(interface):
         item, book = catalog.load(data.book_id, data.directory)
         return item["progress_key"], book, item["location"]
 
-    reading_tools.install(app, resolve_book)
+    reading_tools.install(app, resolve_book, server.notebook_shelf, lan=True)
 
     @app.get("/api/reading-position")
     async def positions(device_id: reading_positions.DeviceID):

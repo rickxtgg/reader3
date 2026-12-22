@@ -720,6 +720,7 @@
          data-book-id="{{ book_id }}"
          {% if handoff %}data-handoff='{{ handoff | tojson }}'{% endif %}
          data-book-dir="{{ book_dir }}"
+         data-book-author="{{ book.metadata.authors|default([], true)|join('、') }}"
          data-progress-key="{{ progress_key }}"
          data-chapter-index="{{ chapter_index }}"
          data-total-chapters="{{ book.spine|length }}"
@@ -770,6 +771,8 @@
     {% if not lan %}<script src="{{ asset_url('js/disk-cache.js') }}"></script>{% endif %}
     {% if reading_tools %}
     <script src="{{ asset_url('js/text-anchors.js') }}"></script>
+    <script src="{{ asset_url('js/text-jump.js') }}"></script>
+    <script src="{{ asset_url('js/notes-markdown.js') }}"></script>
     <script src="{{ asset_url('js/reading-tools.js') }}"></script>
     {% endif %}
 </body>

@@ -40,6 +40,7 @@ from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
+import annotation_backup
 import audio_cache_policy
 import reading_positions
 import reading_tools
@@ -1241,7 +1242,7 @@ def _build_book_info(book_id: str, base_dir: str, index: dict, entry: Optional[d
     }
 
 
-def scan_all_books() -> List[dict]:
+def scan_all_books(*, notebook_only=False) -> List[dict]:
     """扫描所有目录中的书籍"""
     global _shelf_metadata
     books = []
@@ -1292,8 +1293,16 @@ def scan_all_books() -> List[dict]:
             return
         if entry:
             book_id = discovered[key][0] if key in discovered else _disk_book_id(book_id, base_dir)
-        books.append(_build_book_info(book_id, base_dir, metadata.index, entry,
-                                      metadata=metadata, directories=directories.values()))
+        if notebook_only:
+            # 按书名筛选笔记时不需要封面或听书进度，避免为旧书加载全文。
+            books.append({
+                "id": book_id, "location": base_dir, "title": metadata.index["title"],
+                "author": ", ".join(metadata.index.get("authors", [])),
+                "progress_key": _progress_storage_key(book_id, base_dir, metadata.index, entry or {}),
+            })
+        else:
+            books.append(_build_book_info(book_id, base_dir, metadata.index, entry,
+                                          metadata=metadata, directories=directories.values()))
         seen_ids.add(key)
         if BOOK_CACHE_MAX and len(updated) < _SHELF_METADATA_LIMIT:
             updated[key] = metadata
@@ -1566,7 +1575,12 @@ def _resolve_reader_book(data):
     return storage_key, book, directory
 
 
-reading_tools.install(app, _resolve_reader_book)
+def notebook_shelf():
+    return scan_all_books(notebook_only=True)
+
+
+reading_tools.install(app, _resolve_reader_book, notebook_shelf)
+annotation_backup.install(app)
 
 
 @app.post("/api/reading-position")

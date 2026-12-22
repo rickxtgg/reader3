@@ -9,6 +9,7 @@
     <title>我的书库</title>
     <link rel="stylesheet" href="{{ asset_url('css/theme.css') }}">
     <link rel="stylesheet" href="{{ asset_url('css/library.css') }}">
+    <link rel="stylesheet" href="{{ asset_url('css/notebook.css') }}">
     <link rel="stylesheet" href="{{ asset_url('css/dialogs.css') }}">
 </head>
 <body>
@@ -28,6 +29,8 @@
             <path id="icon-arrow" d="M4 12h15m-6-6 6 6-6 6"/>
             <path id="icon-close" d="m6 6 12 12M6 18 18 6"/>
             <path id="icon-mark" d="M6 3h12v18l-6-4-6 4z"/>
+            <path id="icon-notebook" d="M5 3h13a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5V3ZM3 8h4M3 12h4M3 16h4M11 8h5m-5 4h3"/>
+            <path id="icon-download" d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
             <path id="icon-select" d="M20 12v8H4V4h12M9 11l3 3 9-9"/>
             <path id="icon-grid" d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/>
             <path id="icon-list" d="M4 6h1M4 12h1M4 18h1M10 6h10M10 12h10M10 18h10"/>
@@ -43,12 +46,13 @@
         <div class="wrap">
             <a class="brand" href="/">{{ icon('book') }}Reader3</a>
             <label class="search">{{ icon('search') }}<input id="search" type="search" aria-label="搜索书名或作者" placeholder="搜索书名或作者"></label>
+            <button id="open-notebook" aria-controls="notebook-panel" aria-haspopup="dialog" aria-label="笔记本" title="笔记本">{{ icon('notebook') }}<span>笔记本</span></button>
             {% if lan %}
             <form method="post" action="/logout"><button type="submit">退出配对</button></form>
             {% else %}
             <button onclick="toggleTrash()" title="备份区" aria-label="备份区">{{ icon('archive') }}<span>备份区</span></button>
             <button onclick="toggleAdvancedSettings()" title="书库设置" aria-label="书库设置">{{ icon('settings') }}<span>设置</span></button>
-            <button class="primary" data-panel="import-panel">{{ icon('plus') }}导入书籍<i id="job-dot" hidden></i></button>
+            <button class="primary" data-panel="import-panel" aria-label="导入书籍">{{ icon('plus') }}<span>导入<span>书籍</span></span><i id="job-dot" hidden></i></button>
             {% endif %}
         </div>
     </header>
@@ -170,6 +174,9 @@
     {% call panel('book-panel', '书籍详情') %}
         <div id="detail-content"></div>
     {% endcall %}
+    {% call panel('notebook-panel', '笔记本') %}
+        {% include 'notebook.html' %}
+    {% endcall %}
     {% if not lan %}
     {% call panel('import-panel', '导入书籍') %}
         <div class="import-buttons">
@@ -227,6 +234,10 @@
 
     <script src="{{ asset_url('js/dialogs.js') }}"></script>
     <script src="{{ asset_url('js/library.js') }}"></script>
+    <script src="{{ asset_url('js/text-jump.js') }}"></script>
+    <script src="{{ asset_url('js/notes-markdown.js') }}"></script>
+    <script src="{{ asset_url('js/notebook.js') }}"></script>
+    {% if not lan %}<script src="{{ asset_url('js/notes-backup.js') }}"></script>{% endif %}
     <script src="{{ asset_url('js/reading-position.js') }}"></script>
     <script>
         if (window.ReadingPosition) {

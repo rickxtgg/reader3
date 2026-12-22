@@ -384,13 +384,15 @@ small { display: block; color: var(--muted); font-size: 12px; }
     #recent::before { background-size: 64% auto; mask-image: linear-gradient(90deg, transparent 44%, black 78%); }
     #recent h2 { font-size: 20px; }
 }
+@media (max-width: 920px) {
+    .topbar button:not(.primary) span { display: none; }
+}
 @media (max-width: 730px) {
     .list-view .book-card { contain-intrinsic-block-size: auto 125px; }
     .topbar .wrap { flex-wrap: wrap; padding: 12px 0; gap: 6px; }
     .search { order: 1; width: 100%; margin: 5px 0 0; }
     .brand { font-size: 21px; gap: 6px; }
     .brand .icon { width: 23px; }
-    .topbar span { display: none; }
     .topbar button { padding-inline: 7px; }
     .topbar .primary { margin-left: 2px; padding-inline: 10px; }
     main.wrap { padding-top: 20px; }
@@ -427,10 +429,14 @@ small { display: block; color: var(--muted); font-size: 12px; }
     #batch { padding-inline: 10px 0; gap: 6px; }
     .panel-body { padding: 20px 16px; }
 }
+@media (max-width: 390px) {
+    .topbar .primary span span { display: none; }
+}
 @media (max-width: 365px) {
     .brand { font-size: 18px; gap: 4px; }
     .brand .icon { width: 20px; }
     .topbar .wrap { gap: 3px; }
+    .topbar button:not(.primary) { padding-inline: 5px; }
     .topbar .primary { gap: 4px; padding-inline: 7px; }
     .book-actions .icon { display: none; }
     .book-actions .details .icon { display: block; }
