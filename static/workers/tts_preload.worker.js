@@ -1,4 +1,4 @@
-importScripts('./wav_utils.js');
+importScripts('./wav_utils.js?v=mimo1');
 
 const controllers = new Map();
 let runId = 0;
@@ -13,7 +13,7 @@ function abortAll() {
 }
 
 async function fetchBlobForText(text, ttsParams, controller) {
-  const resp = await fetch('/api/tts/speak?text=' + encodeURIComponent(text) + '&' + ttsParams, { signal: controller.signal });
+  const resp = await fetchSpeech(text, ttsParams, controller.signal, true);
   return bufferedAudioBlob(resp, await audioResponseKind(resp));
 }
 
@@ -33,18 +33,9 @@ self.onmessage = async (e) => {
   const tasks = Array.isArray(data.tasks) ? data.tasks : [];
   const ttsParams = data.ttsParams || '';
 
-  // 从 ttsParams 中解析并发数 (concurrency=N)
-  let concurrency = 1;
-  try {
-    const match = ttsParams.match(/concurrency=(\d+)/);
-    if (match) {
-        concurrency = parseInt(match[1], 10);
-        if (isNaN(concurrency) || concurrency < 1) concurrency = 1;
-        if (concurrency > 6) concurrency = 6;
-    }
-  } catch {}
-
-  const MAX_CONCURRENCY = concurrency;
+  const params = new URLSearchParams(ttsParams);
+  const concurrency = parseInt(params.get('concurrency'), 10) || 1;
+  const MAX_CONCURRENCY = params.get('engine') === 'mimo' ? 1 : Math.min(6, Math.max(1, concurrency));
   const queue = [...tasks];
 
   const processNext = async () => {
@@ -72,7 +63,7 @@ self.onmessage = async (e) => {
       if (!aborted && myRun === runId) {
         const error = err?.message || 'ERROR';
         self.postMessage({ type: 'error', id, error });
-        if (/^(LAN_PAIRING_EXPIRED|GPTSOVITS_((REFERENCE|CONFIG|MODEL|CONNECT)_ERROR|BAD_AUDIO)|INDEXTTS_CONNECT_ERROR|EDGE_NOT_INSTALLED):/.test(error)) {
+        if (/^(LAN_PAIRING_EXPIRED|GPTSOVITS_((REFERENCE|CONFIG|MODEL|CONNECT)_ERROR|BAD_AUDIO)|INDEXTTS_CONNECT_ERROR|MIMO_[A-Z_]+):/.test(error)) {
           // 此队列的每个段落都使用同一套配置和配对会话。
           runId++;
           abortAll();

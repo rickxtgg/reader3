@@ -1,4 +1,4 @@
-importScripts('./wav_utils.js');
+importScripts('./wav_utils.js?v=mimo1');
 
 const controllers = new Map();
 
@@ -24,9 +24,7 @@ self.onmessage = async (e) => {
 
   try {
     controllers.set(index, controller);
-    const resp = await fetch('/api/tts/speak?text=' + encodeURIComponent(text) + '&' + ttsParams, {
-      signal: controller.signal
-    });
+    const resp = await fetchSpeech(text, ttsParams, controller.signal, preload);
 
     const kind = await audioResponseKind(resp);
     if (!preload && (kind === 'raw' || kind === 'stream-wav') && resp.body) {

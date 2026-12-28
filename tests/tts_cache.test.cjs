@@ -7,8 +7,8 @@ const vm = require('node:vm');
 
 const source = readFileSync(path.join(__dirname, '../static/js/tts-engine.js'), 'utf8');
 const readerScript = readFileSync(path.join(__dirname, '../static/js/reader.js'), 'utf8');
-const originalVoice = 'engine=edge&voice=A';
-const changedVoice = 'engine=edge&voice=B';
+const originalVoice = 'engine=mimo&mode=preset&voice=Mia';
+const changedVoice = 'engine=mimo&mode=preset&voice=Dean';
 
 function cachePage(overrides = {}) {
   const workers = [];
@@ -176,6 +176,58 @@ function cacheDB(legacy) {
   return indexedDB;
 }
 
+function lanReader(indexedDB = cacheDB()) {
+  const { page } = cachePage({
+    indexedDB, Reader: { serverTtsConfig: { lan: true } }, ttsIsPlaying: true,
+    waitForPlaybackResume: async () => true, playAudioBlob: async () => {},
+    getTTSParams: () => originalVoice + '&stream=true',
+  });
+  vm.runInNewContext(readerScript.slice(readerScript.indexOf('const audioSources ='),
+    readerScript.indexOf('function abortAllFetches()')), page);
+  return page;
+}
+
+test('a complete LAN stream plays again from memory and after reloading without a second synthesis', async () => {
+  const indexedDB = cacheDB();
+  const page = lanReader(indexedDB);
+  const stream = new Blob(['audio'], { type: 'audio/wav' });
+  stream._streamPlayed = true;
+  let requests = 0;
+  page.TTS.fetchAudioViaWorker = async () => { requests++; return stream; };
+  assert.equal(await page.fetchAudioForIndex(0), stream);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await page.TTS.getPreloadStats()).count, 1);
+  for (const browser of [page, lanReader(indexedDB)]) {
+    browser.getTTSParams = () => originalVoice + '&stream=false';
+    browser.TTS.fetchAudioViaWorker = page.TTS.fetchAudioViaWorker;
+    const clip = await browser.fetchAudioForIndex(0);
+    assert.equal(requests, 1);
+    assert.ok(!clip._streamPlayed);
+    assert.equal(clip.type, 'audio/wav');
+    assert.equal(await clip.text(), 'audio');
+  }
+});
+
+test('LAN caches decoded MiMo clips only and respects disabled browser storage', async () => {
+  const page = lanReader();
+  const audio = new Blob(['voice']);
+  page.TTS.fetchAudioViaWorker = async () => audio;
+  page.getTTSParams = () => originalVoice;
+  const clip = await page.fetchAudioForIndex(0);
+  const cached = () => page.TTS.getPreloadBlobByText('a');
+  assert.equal(await cached(), null);
+  page.playAudioBlob = async () => { throw new Error('bad data'); };
+  await assert.rejects(page.playBufferedAudio(clip, 0), /TTS_DECODE_ERROR/);
+  assert.equal(await cached(), null);
+  page.playAudioBlob = async () => {};
+  await page.playBufferedAudio(clip, 0);
+  assert.equal(await cached(), audio);
+  await page.TTS.discardPreloadByText('a');
+  page.TTS.setPreloadLimits({ maxItems: 0 });
+  await page.playBufferedAudio(await page.fetchAudioForIndex(0), 0);
+  assert.equal((await page.TTS.getPreloadStats()).count, 0);
+});
+
 test('discarding a stored preload keeps the same audio in a different book directory', async () => {
   const indexedDB = cacheDB();
   const { page, tts } = cachePage({ indexedDB, crypto: webcrypto });
@@ -193,7 +245,7 @@ test('discarding a stored preload keeps the same audio in a different book direc
 test('v1 entries are migrated once without rewriting audio and remain manageable by directory', async () => {
   const key = await cachePage().tts.audioCacheKey('hi');
   const indexedDB = cacheDB([
-    { key, book: 'book', directory: 'library', engine: 'edge', blob: new Blob(['voice']), updatedAt: 42 },
+    { key, book: 'book', directory: 'library', engine: 'mimo', blob: new Blob(['voice']), updatedAt: 42 },
     { key: 'old', book: 'book', engine: 'edge', blob: new Blob(['past']) },
   ]);
   const { tts } = cachePage({ indexedDB });
@@ -201,7 +253,8 @@ test('v1 entries are migrated once without rewriting audio and remain manageable
   assert.equal(indexedDB.io.blobReads, 2);
   assert.equal(indexedDB.io.blobWrites, 0);
   assert.equal((await tts.getPreloadStats({ book: 'book' })).count, 1);
-  assert.equal((await tts.listPreloadEntries({ engine: 'edge' }))[0].key, key);
+  assert.equal((await tts.listPreloadEntries({ engine: 'mimo' }))[0].key, key);
+  assert.equal((await tts.listPreloadEntries({ engine: 'edge' }))[0].key, 'old');
   const other = cachePage({ indexedDB }).tts;
   assert.equal((await other.getPreloadStats()).totalBytes, 9);
   assert.equal(indexedDB.io.blobReads, 2);
@@ -452,17 +505,17 @@ test('scoped cleanup or a new queue during key calculation leaves no stale audio
 
 test('filtered memory cleanup distinguishes both book directory and voice engine', async () => {
   const { page, tts } = cachePage();
-  const edge = new Blob(['edge']), other = new Blob(['other']);
+  const mimo = new Blob(['mimo']), other = new Blob(['other']);
   const gpt = 'engine=gptsovits';
-  await tts.setPreloadBlobByText('a', edge);
+  await tts.setPreloadBlobByText('a', mimo);
   await tts.setPreloadBlobByText('a', other, gpt);
   page.BOOK_DIR = 'copy';
-  await tts.setPreloadBlobByText('a', edge);
-  await tts.clearIDBPreload({ book: page.BOOK_ID, engine: 'edge' });
+  await tts.setPreloadBlobByText('a', mimo);
+  await tts.clearIDBPreload({ book: page.BOOK_ID, engine: 'mimo' });
   assert.equal(await tts.getPreloadBlobByText('a'), null);
   page.BOOK_DIR = 'library';
-  assert.equal(await tts.getPreloadBlobByText('a'), edge);
-  await tts.clearIDBPreload({ book: page.BOOK_ID, engine: 'edge' });
+  assert.equal(await tts.getPreloadBlobByText('a'), mimo);
+  await tts.clearIDBPreload({ book: page.BOOK_ID, engine: 'mimo' });
   assert.equal(await tts.getPreloadBlobByText('a'), null);
   assert.equal(await tts.getPreloadBlobByText('a', gpt), other);
 });
@@ -470,7 +523,7 @@ test('filtered memory cleanup distinguishes both book directory and voice engine
 test('filtered cleanup applies only to the scope shown when confirmation opened', async () => {
   const fields = {
     'tts-preload-filter': { value: 'book_engine', selectedOptions: [{ textContent: '当前书籍+引擎' }] },
-    'tts-engine': { value: 'edge' },
+    'tts-engine': { value: 'mimo' },
   };
   let accept, removed;
   const page = {
@@ -491,7 +544,7 @@ test('filtered cleanup applies only to the scope shown when confirmation opened'
   assert.equal(removed, undefined);
   accept(true);
   await pending;
-  assert.deepEqual({ ...removed }, { book: 'book', engine: 'edge' });
+  assert.deepEqual({ ...removed }, { book: 'book', engine: 'mimo' });
 });
 
 test('clear all confirms before stopping and reports an incomplete server deletion', async () => {
@@ -540,6 +593,15 @@ for (const secure of [true, false]) {
     assert.ok(longKey.length <= 80);
     assert.notEqual(longKey, await cache.audioCacheKey(longPrefix + '乙'));
     assert.notEqual(key, await cache.audioCacheKey(paragraph, changedVoice));
+    assert.notEqual(key, await cache.audioCacheKey(paragraph, originalVoice + '&style=warm'));
+    const streamKey = (voice, stream) => cache.audioCacheKey(paragraph, voice + '&stream=' + stream);
+    assert.equal(await streamKey(originalVoice, true), await streamKey(originalVoice, false));
+    assert.notEqual(await streamKey(originalVoice, true), await streamKey(changedVoice, false));
+    assert.notEqual(await streamKey('engine=gptsovits', true), await streamKey('engine=gptsovits', false));
+    assert.notEqual(key, await cache.audioCacheKey(paragraph, 'engine=edge&voice=Mia'));
+    const clone = 'engine=mimo&mode=clone&sample=';
+    assert.notEqual(await cache.audioCacheKey(paragraph, clone + 'a'.repeat(64)),
+      await cache.audioCacheKey(paragraph, clone + 'b'.repeat(64)));
     page.BOOK_DIR = 'shelf-b';
     assert.notEqual(key, await cache.audioCacheKey(paragraph));
     page.BOOK_DIR = 'shelf-a';

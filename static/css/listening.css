@@ -2,6 +2,30 @@
 #tts-panel { container: player / inline-size; }
 #tts-panel .strip { width: min(100% - 32px, 890px); }
 #speech-prev .icon { transform: rotate(180deg); }
+#tts-panel .now-reading { container: playback-info / inline-size; }
+#engine-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#speech-speed {
+    flex: none;
+    min-height: 28px;
+    padding-inline: 6px 2px;
+    border: 0;
+    border-radius: 7px;
+    background: var(--soft);
+    color: var(--accent);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+}
+#speech-speed:hover { background: var(--tint); }
+/* 进度和倒计时优先于装饰图标和引擎名，控制按钮仍用原来的两行布局。 */
+@container playback-info (max-width: 285px) {
+    .engine-name:has(#speech-speed:not([hidden])) .icon { display: none; }
+    .engine-name:has(#speech-speed:not([hidden])) #engine-label:has(~ #sleep-compact:not([hidden])) { display: none; }
+}
+@container playback-info (max-width: 225px) {
+    .engine-name:has(#speech-speed:not([hidden])) #engine-label { display: none; }
+    #spoken-position { overflow: hidden; text-overflow: ellipsis; }
+}
 #spoken-position, #sleep-compact {
     color: var(--muted);
     font-size: 12px;
@@ -68,7 +92,6 @@
     }
     #tts-panel .now-reading { order: -2; flex: 0 0 calc(100% - 46px); margin: 0; padding-left: 6px; }
     #tts-panel .engine-name { gap: 8px; font-size: 13px; }
-    #engine-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     #tts-status { font-size: 12px; }
     #tts-panel .collapse { order: -1; }
     #tts-panel .strip button:not(.round) { width: min(12vw, 40px); min-height: 40px; }

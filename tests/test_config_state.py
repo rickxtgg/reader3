@@ -40,13 +40,26 @@ class ConfigStateTests(unittest.TestCase):
 
     def test_partial_config_gets_independent_nested_defaults(self):
         server = self.server
-        config = server._merge_config_defaults({"tts": {"edge": {"rate": "+5%"}}})
+        config = server._merge_config_defaults({"tts": {"indextts": {"top_k": 5}}})
         config["tts"]["saved_refs"].append("test")
         config["book_directories"].append("extra")
-        self.assertEqual(config["tts"]["edge"]["rate"], "+5%")
-        self.assertIn("voice", config["tts"]["edge"])
+        self.assertEqual(config["tts"]["indextts"]["top_k"], 5)
+        self.assertIn("api_url", config["tts"]["indextts"])
         self.assertEqual(server.DEFAULT_CONFIG["tts"]["saved_refs"], [])
         self.assertEqual(server.DEFAULT_CONFIG["book_directories"], ["."])
+
+    def test_legacy_engine_migration_keeps_other_voices_and_reading_progress(self):
+        for engine in ("edge", "gptsovits", "indextts"):
+            saved = {"tts": {"default_engine": engine, "edge": {"rate": "+5%"},
+                             "mimo": {"api_key": "not-public"}, "gptsovits": {"speed_factor": 1.2}},
+                     "reading_progress": {"book": {"chapter_index": 4}}}
+            self.server.write_json_atomic(self.path, saved)
+            config = self.server.load_config()
+            self.assertEqual(config["tts"]["default_engine"], "mimo" if engine == "edge" else engine)
+            self.assertEqual(config["tts"]["mimo"], {"voice": "mimo_default"})
+            self.assertNotIn("edge", config["tts"])
+            self.assertEqual(config["tts"]["gptsovits"]["speed_factor"], 1.2)
+            self.assertEqual(config["reading_progress"], saved["reading_progress"])
 
     def test_load_recovers_valid_backup_and_preserves_unrecoverable_config(self):
         backup = self.path.with_suffix(".json.bak")

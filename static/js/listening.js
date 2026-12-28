@@ -16,6 +16,20 @@ window.Listening = (() => {
   let timer;
   let missed = false;
 
+  // 两处倍速共用同一组选项。只改变后续片段的播放速度，保留朗读队列和定时。
+  const speed = el('mimo-speed');
+  const quickSpeed = el('speech-speed');
+  for (const option of speed.options) quickSpeed.add(option.cloneNode(true));
+  function syncSpeed() {
+    quickSpeed.hidden = el('tts-engine').value !== 'mimo';
+    quickSpeed.value = speed.value;
+  }
+  quickSpeed.onchange = () => {
+    if (el('tts-engine').value !== 'mimo') return;
+    speed.value = quickSpeed.value;
+    saveTTSSettings();
+  };
+
   function syncControls() {
     const index = Reader.tts.currentIndex();
     const total = Reader.tts.paragraphs.length;
@@ -102,8 +116,9 @@ window.Listening = (() => {
   }
   tick();
   syncControls();
+  syncSpeed();
   return {
-    syncControls, clear,
+    syncControls, syncSpeed, clear,
     chapterOnly: () => chapterOnly,
     deadline: () => deadline,
     expired: () => missed || Boolean(deadline && deadline <= Date.now()),

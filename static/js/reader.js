@@ -414,6 +414,7 @@ let ttsAutoAdvance = true;
 let ttsSkipToc = true;
 let ttsSkipCopyright = true;
 let TTS_PRELOAD_COUNT = -1;
+let MIMO_CONCURRENCY = 1;
 window.ttsPlay = ttsPlay;
 window.ttsPause = ttsPause;
 window.ttsStop = ttsStop;
@@ -428,6 +429,20 @@ Reader.tts.setAutoAdvance = (v) => { ttsAutoAdvance = !!v; };
 
 function onTTSEngineChange() {
     saveTTSSettings();
+    applySpeechChange();
+}
+
+function applySpeechChange() {
+    window.stopMimoPreview?.();
+    // 换引擎或音色时作废正在等待的进度查询和旧队列，保留实际听到的段落。
+    playbackRevision++;
+    if (ttsIsPlaying || playbackFailure) {
+        const index = playbackFailure ? playbackFailure.index : ttsCurrentIndex;
+        ttsStop(false, '声音设置已更新，点击播放继续');
+        requestedStart = { index, autoAdvance: false };
+    } else {
+        updateTTSStatus('声音设置已更新');
+    }
 }
 
 function syncReaderChrome() {
@@ -772,28 +787,92 @@ function updateEngineSettingsVisibility() {
     window.Settings?.updateVisibility();
 }
 
-// Edge TTS 显示更新函数
-function updateEdgeRateDisplay() {
-    const val = document.getElementById('edge-rate').value;
-    document.getElementById('edge-rate-value').textContent = (val >= 0 ? '+' : '') + val + '%';
+let mimoPreview = null;
+const mimoPreviewText = document.getElementById('mimo-preview-text');
+mimoPreviewText.placeholder = '你好，欢迎使用朗读功能。愿你在书页之间，享受一段安静的时光。';
+
+function onMimoPreviewInput() {
+    // 改写文案只让云端试听失效，听本地原声时不打断播放。
+    if (mimoPreview && !mimoPreview.controller) stopMimoPreview();
+    Settings.setDesignPreview(null);
 }
-function updateEdgeVolumeDisplay() {
-    const val = document.getElementById('edge-volume').value;
-    document.getElementById('edge-volume-value').textContent = (val >= 0 ? '+' : '') + val + '%';
+
+function resetMimoPreviewText() {
+    if (!mimoPreviewText.value) return;
+    mimoPreviewText.value = '';
+    onMimoPreviewInput();
 }
-function updateEdgePitchDisplay() {
-    const val = document.getElementById('edge-pitch').value;
-    document.getElementById('edge-pitch-value').textContent = (val >= 0 ? '+' : '') + val + 'Hz';
+
+function closeMimoPreview() {
+    stopMimoPreview();
+    mimoPreviewText.value = '';
+    document.getElementById('mimo-preview-options').open = false;
 }
-function resetEdgeSettings() {
-    document.getElementById('edge-voice').value = 'zh-CN-XiaoxiaoNeural';
-    document.getElementById('edge-rate').value = 0;
-    document.getElementById('edge-volume').value = 0;
-    document.getElementById('edge-pitch').value = 0;
-    updateEdgeRateDisplay();
-    updateEdgeVolumeDisplay();
-    updateEdgePitchDisplay();
-    saveTTSSettings();
+
+function stopMimoPreview() {
+    if (!mimoPreview) return;
+    const { ctx, button, label, controller } = mimoPreview;
+    mimoPreview = null;
+    button.textContent = label;
+    if (controller) controller.abort();
+    else window.TTS.abortFetchWorker();
+    ctx.close().catch(() => {});
+    updateTTSStatus('试听已结束');
+}
+
+async function previewMimo(button, original = false) {
+    if (mimoPreview?.button === button) return stopMimoPreview();
+    if (mimoPreview) stopMimoPreview();
+    if (ttsIsPlaying || ttsStopping) return updateTTSStatus('请先停止朗读再试听');
+    if (original && SERVER_TTS_CONFIG.lan) return;
+    const error = Settings.mimoValidation();
+    if (error) return updateTTSStatus(error);
+    const text = mimoPreviewText.value.trim() || mimoPreviewText.placeholder;
+    if (!original && text.length > 120) return updateTTSStatus('试听文案不能超过 120 字');
+    // 试听和正文共用取音任务，旧的进度查询返回后不能再启动正文。
+    playbackRevision++;
+    const params = getTTSParams();
+    const isDesign = document.getElementById('mimo-mode').value === 'design';
+    if (isDesign) Settings.setDesignPreview(null);
+    let ctx;
+    try {
+        ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const controller = original ? new AbortController() : null;
+        mimoPreview = { ctx, button, label: button.textContent, controller };
+        button.textContent = '取消试听';
+        await ctx.resume();
+        if (ctx !== mimoPreview?.ctx) return;
+        let blob;
+        if (original) {
+            const id = new URLSearchParams(params).get('sample');
+            const response = await fetch('/api/tts/mimo/samples/' + encodeURIComponent(id) + '/audio', {
+                method: 'POST', signal: controller.signal,
+            });
+            if (!response.ok) await readTTSResponse(response);
+            blob = await response.blob();
+        } else {
+            blob = await window.TTS.fetchAudioViaWorker(-1, {
+                text, ttsParams: params, preload: true,
+            });
+        }
+        if (ctx !== mimoPreview?.ctx) return;
+        const audio = await ctx.decodeAudioData(await blob.arrayBuffer());
+        if (ctx !== mimoPreview?.ctx) return;
+        const source = ctx.createBufferSource();
+        source.buffer = audio;
+        source.playbackRate.value = original ? 1 : mimoSpeed();
+        source.connect(ctx.destination);
+        source.onended = () => { if (ctx === mimoPreview?.ctx) stopMimoPreview(); };
+        button.textContent = '停止试听';
+        updateTTSStatus(original ? '正在播放参考音频原声' : '正在试听 MiMo 音色');
+        source.start();
+        if (isDesign && params === getTTSParams()) Settings.setDesignPreview(blob);
+    } catch (error) {
+        if (ctx && ctx !== mimoPreview?.ctx) return;
+        stopMimoPreview();
+        if (original) return updateTTSStatus('原声播放失败，' + error.message);
+        handleTTSError(error);
+    }
 }
 
 function saveTTSSettings() {
@@ -1399,6 +1478,7 @@ function getTTSParams() {
 loadTTSSettings();
 syncReaderChrome();
 document.getElementById('tts-engine').addEventListener('change', syncReaderChrome);
+document.getElementById('voice-dialog').addEventListener('close', closeMimoPreview);
 updatePreloadLimitsUI();
 if (!SERVER_TTS_CONFIG.lan) {
     renderRefList();
@@ -1451,8 +1531,8 @@ function handleTTSError(error, index) {
         userMsg = 'IndexTTS2 请求失败：' + (msg || raw || '未知错误');
     } else if (code === 'INDEXTTS_UNKNOWN_ERROR') {
         userMsg = 'IndexTTS2 未知错误：' + (msg || raw || '未知错误');
-    } else if (code === 'EDGE_NOT_INSTALLED') {
-        userMsg = '未安装 edge-tts，请在服务器上执行 pip install edge-tts';
+    } else if (code?.startsWith('MIMO_')) {
+        userMsg = msg || 'MiMo 朗读失败，请检查电脑端配置';
     } else {
         userMsg = '朗读服务错误：' + (msg || raw || '未知错误');
     }
@@ -1641,6 +1721,25 @@ async function persistPreloadCount(count) {
 }
 
 let preloadSync = Promise.resolve();
+function updateMimoConcurrency() {
+    const field = document.getElementById('mimo-concurrency');
+    const count = Number(field.value);
+    if (Number.isInteger(count) && count >= 1 && count <= 4) {
+        MIMO_CONCURRENCY = count;
+        saveTTSSettings();
+    } else {
+        field.value = String(MIMO_CONCURRENCY);
+    }
+}
+
+let lastPreloadLimit = 1;
+function togglePreloadLimit() {
+    if (TTS_PRELOAD_COUNT >= 0) lastPreloadLimit = TTS_PRELOAD_COUNT;
+    document.getElementById('tts-preload-count').value =
+        document.getElementById('tts-preload-limited').checked ? String(lastPreloadLimit) : '-1';
+    return updatePreloadCount();
+}
+
 function updatePreloadCount() {
     const field = document.getElementById('tts-preload-count');
     const count = Number(field.value);
@@ -1704,15 +1803,15 @@ function blobToBase64(blob) {
 // 保存音频到服务端缓存
 async function cacheAudio(index, blob, cacheKey) {
     try {
-
+        const { signal } = playbackController;
         const base64 = await blobToBase64(blob);
-        if (!ttsIsPlaying) return;
+        if (!ttsIsPlaying || signal.aborted) return;
 
         const response = await fetch('/api/tts/cache', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ cache_key: cacheKey, audio_data: base64 }),
-            signal: playbackController.signal
+            signal
         });
 
         if (!response.ok) throw new Error('HTTP ' + response.status);
@@ -1804,42 +1903,32 @@ let globalCurrentPlayingIndex = -1; // 当前正在播放的段落索引
 let scheduledSegments = [];
 let segmentMonitorRunning = false;
 
+function syncPlayingSegment() {
+    const ctx = globalAudioContext;
+    if (!ttsIsPlaying || ttsIsPaused || !ctx || ctx.state === 'suspended') return;
+    // 音频按时间顺序调度，只保留还没开始的片段。极短段落可能在两次轮询之间播完。
+    const now = ctx.currentTime || 0;
+    let segment;
+    while (scheduledSegments.length && scheduledSegments[0].startAt <= now) {
+        segment = scheduledSegments.shift();
+    }
+    if (!segment || segment.index === globalCurrentPlayingIndex || segment.index < 0) return;
+    globalCurrentPlayingIndex = ttsCurrentIndex = segment.index;
+    updateTTSProgress();
+    const para = ttsParagraphs[segment.index];
+    if (para) {
+        updateTTSStatus('正在朗读: ' + para.text.substring(0, 30) + '...');
+        highlightParagraph(segment.index, 'smooth');
+    }
+    saveProgressToServer(CHAPTER_INDEX, segment.index);
+}
+
 async function startSegmentMonitor() {
     if (segmentMonitorRunning) return;
     segmentMonitorRunning = true;
     try {
         while (ttsIsPlaying && globalAudioContext) {
-            const ctx = globalAudioContext;
-            if (ttsIsPaused || ctx.state === 'suspended') {
-                await new Promise(r => setTimeout(r, 80));
-                continue;
-            }
-            const now = ctx.currentTime || 0;
-            let candidate = null;
-            for (let i = 0; i < scheduledSegments.length; i++) {
-                const seg = scheduledSegments[i];
-                if (!seg) continue;
-                if (seg.startAt <= now) {
-                    if (!candidate || seg.startAt > candidate.startAt) {
-                        candidate = seg;
-                    }
-                }
-                if (seg.startAt < now - 10) {
-                    scheduledSegments.splice(i, 1);
-                    i--;
-                }
-            }
-            if (candidate && candidate.index !== globalCurrentPlayingIndex && candidate.index >= 0) {
-                globalCurrentPlayingIndex = candidate.index;
-                ttsCurrentIndex = candidate.index;
-                updateTTSProgress();
-                const para = ttsParagraphs[globalCurrentPlayingIndex];
-                if (para) {
-                    updateTTSStatus('正在朗读: ' + para.text.substring(0, 30) + '...');
-                    highlightParagraph(globalCurrentPlayingIndex, 'smooth');
-                }
-                saveProgressToServer(CHAPTER_INDEX, globalCurrentPlayingIndex);
-            }
+            syncPlayingSegment();
             await new Promise(r => setTimeout(r, 80));
         }
     } finally {
@@ -1907,6 +1996,12 @@ function enqueueAudioBuffer(audioBuffer, paragraphIndex = -1) {
 }
 
 // 全局播放器：独立进程，持续从队列中取出并播放
+function mimoSpeed() {
+    if (document.getElementById('tts-engine').value !== 'mimo') return 1;
+    const value = Number(document.getElementById('mimo-speed')?.value);
+    return value >= 0.75 && value <= 2 ? value : 1;
+}
+
 async function startGlobalPlayer() {
     if (globalPlayerRunning || ttsIsPaused) {
         console.log('[Global Player] 已在运行中');
@@ -1933,6 +2028,10 @@ async function startGlobalPlayer() {
     console.log('[Global Player] 启动，currentTime=', ctx.currentTime.toFixed(3));
 
     while (globalPlayerRunning && ttsIsPlaying && globalAudioContext === ctx) {
+        if (ttsIsPaused) {
+            await waitForPlaybackResume();
+            continue;
+        }
         // 从队列取出数据
         const item = globalPlayQueue.shift();
 
@@ -1987,14 +2086,17 @@ async function startGlobalPlayer() {
             }
 
             const startAt = globalNextPlayTime;
+            const speed = mimoSpeed();
+            if (speed !== 1) source.playbackRate.value = speed;
             source.start(startAt);
             globalChunkCount++;
 
-            const dur = audioBuffer.duration;
+            const dur = audioBuffer.duration / speed;
             console.log('[Global Player] 播放 #' + globalChunkCount + ' dur=' + dur.toFixed(3) + 's startAt=' + startAt.toFixed(3) + ' queueLeft=' + globalPlayQueue.length);
             globalNextPlayTime += dur;
             scheduledSegments.push({ index: paragraphIndex, startAt });
             if (!segmentMonitorRunning) startSegmentMonitor();
+            else if (startAt <= now) syncPlayingSegment();
 
             const horizonLimit = 1.0;
             while (globalPlayerRunning && ttsIsPlaying && globalAudioContext === ctx) {
@@ -2182,9 +2284,28 @@ async function collectStreamData(response) {
 // 同一次朗读的进度、缓存和下一章请求共用一个取消信号，包含响应正文读取。
 let playbackController = new AbortController();
 
-const audioSources = new WeakMap();
+async function waitForPlaybackResume() {
+    const { signal } = playbackController;
+    while (ttsIsPlaying && ttsIsPaused && !signal.aborted) {
+        await retryDelay(50, signal);
+    }
+    return ttsIsPlaying && !signal.aborted;
+}
 
-async function fetchAudioForIndex(index) {
+const audioSources = new WeakMap();
+const activeFetches = new Set();
+let repairingMimoCache = false;
+
+function saveValidatedAudio(index, blob, { key, params }) {
+    if (key) return cacheAudio(index, blob, key);
+    if (params.startsWith('engine=mimo&')) {
+        // 流式标记只对这一次播放有效。内存缓存也必须能再次解码、发声。
+        const clip = blob._streamPlayed ? blob.slice(0, blob.size, blob.type) : blob;
+        return window.TTS.setPreloadBlobByText(ttsParagraphs[index].text, clip, params);
+    }
+}
+
+async function fetchAudioForIndex(index, preload = false) {
     if (index >= ttsParagraphs.length) return null;
 
     const para = ttsParagraphs[index];
@@ -2200,12 +2321,19 @@ async function fetchAudioForIndex(index) {
         audioSources.set(cached, { key, params, cached: true });
         return cached;
     }
-    if (!ttsIsPlaying) throw new Error('ABORTED');
-    const blob = await window.TTS.fetchAudioViaWorker(index, { ttsParams: params });
-    // 流式音频已校验并送入播放器，普通音频要等解码成功才能写入缓存。
-    if (key && blob && ttsIsPlaying) {
-        if (blob._streamPlayed) await cacheAudio(index, blob, key);
-        else audioSources.set(blob, { key, params, cached: false });
+    if (!await waitForPlaybackResume()) throw new Error('ABORTED');
+    const blob = await window.TTS.fetchAudioViaWorker(index, { ttsParams: params, preload });
+    // 超前段可能很久以后才播放。先校验并保存完整音频，不把解码后的数据留在播放队列中。
+    if (blob && ttsIsPlaying) {
+        if (blob._streamPlayed) void saveValidatedAudio(index, blob, { key, params });
+        else if (preload) {
+            try {
+                await getGlobalAudioContext().decodeAudioData(await blob.arrayBuffer());
+            } catch {
+                throw new Error('TTS_DECODE_ERROR:解码失败');
+            }
+            if (ttsIsPlaying) await saveValidatedAudio(index, blob, { key, params });
+        } else audioSources.set(blob, { key, params, cached: false });
     }
     return blob;
 }
@@ -2213,23 +2341,35 @@ async function fetchAudioForIndex(index) {
 async function playBufferedAudio(blob, index) {
     const source = audioSources.get(blob);
     try {
-        await playAudioBlob(blob, index);
-        if (!source?.cached && source?.key && ttsIsPlaying) await cacheAudio(index, blob, source.key);
+        await playAudioBlob(source?.repaired || blob, index);
+        if (source && !source.cached && ttsIsPlaying) await saveValidatedAudio(index, blob, source);
     } catch (e) {
         if (!ttsIsPlaying) return;
-        if (!source?.cached) throw new Error('TTS_DECODE_ERROR:解码失败');
+        if (!source?.cached || source.repaired) throw new Error('TTS_DECODE_ERROR:解码失败');
         // 只对缓存命中做一次绕过缓存的重取，使用当时的音色和语速。
         const { key, params } = source;
         if (key) knownMissingKeys.add(key);
         await window.TTS.discardPreloadByText(ttsParagraphs[index].text, params);
-        if (!ttsIsPlaying) return;
-        const fresh = await window.TTS.fetchAudioViaWorker(index, { ttsParams: params });
+        let fresh;
+        repairingMimoCache = params.startsWith('engine=mimo&');
+        try {
+            // 损坏缓存的补取也占用一路，优先于新的预合成。
+            while (repairingMimoCache && ttsIsPlaying && activeFetches.size >= MIMO_CONCURRENCY) {
+                await Promise.race(activeFetches);
+            }
+            if (!await waitForPlaybackResume()) return;
+            fresh = await window.TTS.fetchAudioViaWorker(index, { ttsParams: params });
+        } finally {
+            repairingMimoCache = false;
+        }
         if (!ttsIsPlaying) return;
         if (!fresh?._streamPlayed) {
             try { await playAudioBlob(fresh, index); }
             catch { throw new Error('TTS_DECODE_ERROR:解码失败'); }
         }
-        if (key && ttsIsPlaying) await cacheAudio(index, fresh, key);
+        // 已排队的相邻重复段共用此缓存来源，修复一次即可。
+        source.repaired = fresh._streamPlayed ? fresh.slice(0, fresh.size, fresh.type) : fresh;
+        if (ttsIsPlaying) await saveValidatedAudio(index, fresh, source);
     }
 }
 
@@ -2239,91 +2379,120 @@ function abortAllFetches() {
     try { window.TTS && window.TTS.abortFetchWorker && window.TTS.abortFetchWorker(); } catch (e) {}
 }
 
-// Fetch Worker: 持续从队列中取出任务并执行
-// 在流式模式下，一次只获取一个段落以确保 chunks 按顺序入队
-async function startFetchWorker() {
-    if (ttsFetchWorkerRunning) return;
-    ttsFetchWorkerRunning = true;
-    console.log('[TTS Fetch Worker] 启动');
+function queuePlaybackResult(index, result) {
+    ttsReadyQueue[index] = result;
+    if (!ttsPlaybackWorkerRunning) {
+        ttsPlaybackWorkerPromise = startPlaybackWorker();
+    }
+}
 
-    while (ttsFetchWorkerRunning && ttsIsPlaying && !fetchFailed) {
-        if (ttsIsPaused) {
-            await new Promise(r => setTimeout(r, 100));
-            continue;
-        }
-        // 取出下一个待获取的索引
-        const index = ttsFetchQueue.shift();
-
-        if (index === undefined) {
-            // 队列为空，检查是否需要预加载下一章
-            checkStartNextChapterPreload();
-            await new Promise(r => setTimeout(r, 100));
-            continue;
-        }
-
-        // 跳过已有音频的索引
-        if (ttsReadyQueue[index]) {
-            continue;
-        }
-
-        // 流式片段会直接送入播放器，必须先让前面的缓存音频完成解码入队。
-        const isStreaming = document.getElementById('tts-engine').value === 'gptsovits'
-            && (document.getElementById('gptsovits-streaming')?.checked ?? true);
-        if (isStreaming && index > ttsNextPlayIndex) {
-            console.log('[TTS Fetch] 流式模式等待播放进度... idx=', index, 'nextPlay=', ttsNextPlayIndex);
-            ttsFetchQueue.unshift(index);  // 放回队首
-            await new Promise(r => setTimeout(r, 100));
-            continue;
-        }
-
+// 同一段的重试保留原来的并发名额。后面的段落失败时，较早的段落仍需完成。
+async function fetchQueuedAudio(index, engine, preload) {
+    while (ttsIsPlaying) {
         try {
-            const blob = await fetchAudioForIndex(index);
-
-            if (!ttsIsPlaying) break;
-            if (blob) {
-                ttsReadyQueue[index] = blob;
-                ttsRetryCount[index] = 0;
-
-                // 通知 Playback Worker 有新音频可用
-                if (!ttsPlaybackWorkerRunning && ttsIsPlaying) {
-                    ttsPlaybackWorkerPromise = startPlaybackWorker();
-                }
-
-                // 检查是否可以开始预加载下一章
-                checkStartNextChapterPreload();
-            } else {
-                throw new Error('TTS_DECODE_ERROR:未收到音频');
-            }
-
+            const blob = await fetchAudioForIndex(index, preload);
+            if (!ttsIsPlaying) return;
+            if (!blob) throw new Error('TTS_DECODE_ERROR:未收到音频');
+            queuePlaybackResult(index, blob);
+            checkStartNextChapterPreload();
+            return blob;
         } catch (e) {
-            // 如果是主动取消，不再重试
-            if (!ttsIsPlaying || e.message === 'ABORTED') {
-                continue;
-            }
+            if (!ttsIsPlaying || e.message === 'ABORTED') return;
             const retries = (ttsRetryCount[index] || 0) + 1;
             ttsRetryCount[index] = retries;
-            const permanent = /^(GPTSOVITS_(REFERENCE_ERROR|CONFIG_ERROR|MODEL_ERROR|BAD_AUDIO)|TTS_STREAM_INTERRUPTED|TTS_DECODE_ERROR|EDGE_NOT_INSTALLED):/.test(e.message);
+            const permanent = /^(GPTSOVITS_(REFERENCE_ERROR|CONFIG_ERROR|MODEL_ERROR|BAD_AUDIO)|TTS_STREAM_INTERRUPTED|TTS_DECODE_ERROR):/.test(e.message)
+                || (engine === 'mimo' && (retries > 1 || ttsParagraphs[index].text.length > 500
+                    || !/^MIMO_(CONNECT|SERVICE)_ERROR:/.test(e.message)));
             if (permanent || pairingExpired(e) || retries > TTS_MAX_RETRY) {
-                // 取音可能领先于播放。保留前面成功的段落，到失败段才暂停。
                 fetchFailed = true;
-                ttsReadyQueue[index] = { failure: e };
-                break;
+                queuePlaybackResult(index, { failure: e });
+                return;
             }
             updateTTSStatus('获取失败，正在重试 (' + retries + '/' + TTS_MAX_RETRY + ')...');
             await retryDelay(1000 * retries, playbackController.signal);
-            if (ttsIsPlaying) ttsFetchQueue.unshift(index);
+            if (!await waitForPlaybackResume()) return;
         }
     }
+}
 
-    ttsFetchWorkerRunning = false;
-    console.log('[TTS Fetch Worker] 停止');
+async function startFetchWorker() {
+    if (ttsFetchWorkerRunning) return;
+    ttsFetchWorkerRunning = true;
+    const engine = document.getElementById('tts-engine').value;
+    const mimo = engine === 'mimo';
+    let previous;
+    try {
+        while (ttsIsPlaying && !fetchFailed) {
+            if (ttsIsPaused) {
+                await waitForPlaybackResume();
+                continue;
+            }
+            const slots = mimo ? MIMO_CONCURRENCY - Number(repairingMimoCache) : 1;
+            if (activeFetches.size >= slots) {
+                if (activeFetches.size) await Promise.race(activeFetches);
+                else await retryDelay(50, playbackController.signal);
+                continue;
+            }
+
+            const index = ttsFetchQueue[0];
+            if (index === undefined) {
+                if (!activeFetches.size) checkStartNextChapterPreload();
+                await retryDelay(100, playbackController.signal);
+                continue;
+            }
+            // 正数限制以实际发声的位置为准，不能让预解码进度放大预取范围。
+            if (mimo && TTS_PRELOAD_COUNT >= 0 && (TTS_PRELOAD_COUNT === 0
+                ? index > ttsNextPlayIndex || hasPendingAudio()
+                : index > ttsCurrentIndex + TTS_PRELOAD_COUNT)) {
+                await retryDelay(50, playbackController.signal);
+                continue;
+            }
+            if (engine === 'gptsovits' && (document.getElementById('gptsovits-streaming')?.checked ?? true)
+                && index > ttsNextPlayIndex) {
+                if (ttsPlaybackWorkerRunning) await ttsPlaybackWorkerPromise;
+                else await retryDelay(50, playbackController.signal);
+                continue;
+            }
+            ttsFetchQueue.shift();
+            if (ttsReadyQueue[index]) continue;
+
+            // 只有轮到播放的段落可以直接送入音频流，超前段必须等整段返回再按序入队。
+            const preload = mimo && (index > ttsNextPlayIndex || index > ttsCurrentIndex + 1);
+            let task;
+            if (mimo && previous?.index === index - 1 && ttsParagraphs[index - 1].text === ttsParagraphs[index].text) {
+                // 相邻重复段共用在途请求。去掉流式标记，让第二段正常发声。
+                task = previous.task.then(blob => {
+                    if (!blob || !ttsIsPlaying) return;
+                    const copy = audioSources.get(blob)?.cached ? blob : blob.slice(0, blob.size, blob.type);
+                    queuePlaybackResult(index, copy);
+                    return copy;
+                });
+            } else {
+                task = fetchQueuedAudio(index, engine, preload);
+            }
+            previous = { index, task };
+            activeFetches.add(task);
+            task.finally(() => activeFetches.delete(task));
+        }
+    } finally {
+        // 切换音色、跳段或停止时，旧请求全部退出后再复用段号。
+        await Promise.allSettled(activeFetches);
+        ttsFetchWorkerRunning = false;
+    }
+}
+
+function hasPendingAudio() {
+    return globalPlayQueue.length > 0 || globalNextPlayTime > (globalAudioContext?.currentTime || 0);
 }
 
 async function waitForGlobalPlaybackToFinish() {
     while (ttsIsPlaying) {
+        if (!ttsIsPaused && !hasPendingAudio()) {
+            syncPlayingSegment();
+            return;
+        }
         const remaining = globalNextPlayTime - (globalAudioContext?.currentTime || 0);
-        if (!ttsIsPaused && globalPlayQueue.length === 0 && remaining <= 0) return;
-        await new Promise(r => setTimeout(r, Math.min(Math.max(remaining * 1000, 50), 250)));
+        await retryDelay(Math.min(Math.max(remaining * 1000, 50), 250), playbackController.signal);
     }
 }
 
@@ -2335,7 +2504,7 @@ async function startPlaybackWorker() {
 
     while (ttsPlaybackWorkerRunning && ttsIsPlaying) {
         if (ttsIsPaused) {
-            await new Promise(r => setTimeout(r, 100));
+            await waitForPlaybackResume();
             continue;
         }
         // 检查是否朗读完成
@@ -2350,11 +2519,8 @@ async function startPlaybackWorker() {
         const index = ttsNextPlayIndex;
         const audioData = ttsReadyQueue[index];
 
-        if (!audioData) {
-            // 音频还没准备好，等待
-            await new Promise(r => setTimeout(r, 50));
-            continue;
-        }
+        // 下一个结果到达时由 queuePlaybackResult 直接唤醒，避免每段等待轮询。
+        if (!audioData) break;
 
         if (audioData.failure) {
             await waitForGlobalPlaybackToFinish();
@@ -2368,16 +2534,17 @@ async function startPlaybackWorker() {
             // 流式数据已经入队，这里只需进行流控
             // 如果队列太长，等待播放器消耗
             while (ttsIsPlaying && globalPlayQueue.length > TTS_STREAM_QUEUE_MAX) { // 流式chunk多，阈值大一点
-                await new Promise(r => setTimeout(r, 100));
+                await retryDelay(100, playbackController.signal);
             }
         } else {
             // 播放音频 (Blob)
             try {
                 // 限制队列长度，防止预解码过多音频
                 while (ttsIsPlaying && globalPlayQueue.length > TTS_DECODE_QUEUE_MAX) {
-                    await new Promise(r => setTimeout(r, 100));
+                    await retryDelay(100, playbackController.signal);
                 }
 
+                if (!await waitForPlaybackResume()) break;
                 await playBufferedAudio(audioData, index);
                 console.log('[TTS Playback] 入队完成 idx=', index);
             } catch (e) {
@@ -2388,6 +2555,7 @@ async function startPlaybackWorker() {
             }
         }
 
+        if (!ttsIsPlaying) break;
         // 清理已送去播放的音频。进度等这段真正响起来再记。
         delete ttsReadyQueue[index];
         ttsNextPlayIndex++;
@@ -2455,6 +2623,7 @@ function enqueueMoreFetches() {
 
 // 检查是否应该开始预加载下一章
 function checkStartNextChapterPreload() {
+    if (document.getElementById('tts-engine').value === 'mimo') return;
     if (!ttsIsPlaying || TTS_PRELOAD_COUNT === 0 || nextChapterPreloadStarted || window.Listening?.chapterOnly()) return;
     if (nextFetchIndex < ttsParagraphs.length || ttsFetchQueue.length > 0) return;
     if (!ttsAutoAdvance || CHAPTER_INDEX >= TOTAL_CHAPTERS - 1) return;
@@ -2770,6 +2939,11 @@ function jumpSpokenParagraph(delta) {
 }
 
 async function ttsPlay(forceRestart = false, manualStartIndex = null, autoAdvance = false) {
+    window.stopMimoPreview?.();
+    if (document.getElementById('tts-engine').value === 'mimo') {
+        const error = window.Settings?.mimoValidation?.();
+        if (error) return updateTTSStatus(error);
+    }
     if (gptWeightChangePending && document.getElementById('tts-engine').value === 'gptsovits') {
         updateTTSStatus('正在切换模型，请稍后再播放');
         return;
@@ -2946,9 +3120,8 @@ async function ttsPlay(forceRestart = false, manualStartIndex = null, autoAdvanc
     // 添加初始获取任务
     enqueueMoreFetches();
 
-    // 启动两个独立的 Worker
+    // 首个音频或错误返回时再启动播放任务。
     ttsFetchWorkerPromise = startFetchWorker();
-    ttsPlaybackWorkerPromise = startPlaybackWorker();
 }
 
 async function ttsPause() {
@@ -2960,7 +3133,10 @@ async function ttsPause() {
         if (revision !== playbackRevision) return;
         console.log('[TTS] AudioContext suspended');
     } catch (e) {
-        if (revision === playbackRevision) ttsIsPaused = false;
+        if (revision === playbackRevision) {
+            ttsIsPaused = false;
+            if (!globalPlayerRunning && globalPlayQueue.length) startGlobalPlayer();
+        }
         console.error('[TTS] Suspend failed:', e);
         return;
     }
@@ -3034,6 +3210,7 @@ function ensurePlaybackStopped() {
 }
 
 async function ttsStop(isChapterEnd = false, reason = '') {
+    window.stopMimoPreview?.();
     const endHere = isChapterEnd && window.Listening?.chapterOnly();
     if (!isChapterEnd || endHere || !ttsAutoAdvance || CHAPTER_INDEX >= TOTAL_CHAPTERS - 1) {
         window.Listening?.clear();

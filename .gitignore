@@ -15,6 +15,11 @@ wheels/
 # Local bookshelf, reading history, speech samples and generated audio
 /config.json
 /config.json.bak
+/mimo-key.json
+/.mimo-key.json.*
+/mimo-rate.json
+/mimo-rate.json.lock
+/.mimo-rate.json.*
 /reading_positions.json
 /reading_positions.json.lock
 /annotations.json

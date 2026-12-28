@@ -9,7 +9,9 @@
     display: none;
 }
 
-#tts-settings-content:has(#tts-engine option[value="edge"]:checked) .tts-upload,
+#tts-settings-content:has(#tts-engine option[value="mimo"]:checked) .tts-upload,
+#tts-settings-content:not(:has(#tts-engine option[value="mimo"]:checked)) #mimo-concurrency-field,
+#mimo-settings [hidden],
 .tts-emotion:not(:has(input:checked)) #indextts-emo-text {
     display: none;
 }
@@ -103,7 +105,7 @@
     font-variant-numeric: tabular-nums;
 }
 
-#tts-settings-content :where(select, input[type="text"], input[type="number"], button) {
+#tts-settings-content :where(select, input[type="text"], input[type="number"], input[type="password"], textarea, button) {
     min-width: 0;
     min-height: 36px;
     color: var(--text);
@@ -115,12 +117,12 @@
     line-height: 1.4;
 }
 
-#tts-settings-content :is(select, input[type="text"], input[type="number"]) {
+#tts-settings-content :is(select, input[type="text"], input[type="number"], input[type="password"], textarea) {
     width: 100%;
     text-overflow: ellipsis;
 }
 
-#tts-settings-content input::placeholder {
+#tts-settings-content :is(input, textarea)::placeholder {
     color: var(--muted);
 }
 
@@ -142,7 +144,7 @@
     background: var(--surface);
 }
 
-#tts-settings-content :is(input, select, button, summary):focus-visible {
+#tts-settings-content :is(input, select, textarea, button, summary):focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
 }
@@ -169,6 +171,43 @@
 
 .tts-group summary::-webkit-details-marker {
     display: none;
+}
+
+#mimo-key-panel { border-top: none; }
+#mimo-key-panel summary { padding-top: 0; }
+#mimo-key-panel:not([open]) summary { padding-bottom: 0; }
+#mimo-scope { gap: 2px; }
+#mimo-scope small { padding-left: 23px; line-height: 1.5; }
+#mimo-scope:has(:checked) label { color: var(--accent); }
+#tts-settings-content #mimo-styles button[aria-pressed="true"] {
+    color: var(--accent);
+    border-color: currentColor;
+}
+#tts-settings-content #mimo-custom button { flex: none; padding-inline: 10px; }
+#tts-settings-content #mimo-settings button:disabled { opacity: .55; cursor: default; }
+#mimo-preview-options summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+#mimo-preview-options[open] summary { margin-bottom: 8px; }
+#mimo-preview-reset { justify-self: end; }
+#tts-settings-content #mimo-settings .tts-options:not([hidden]) { display: flex; column-gap: 8px; }
+#tts-settings-content :is(#mimo-styles, #mimo-sample-actions, #mimo-preview-actions) button {
+    flex: 1;
+    padding-inline: 6px;
+}
+#tts-settings-content #mimo-save-design:enabled {
+    color: var(--surface);
+    background: var(--accent);
+    border-color: var(--accent);
+}
+#mimo-settings textarea { resize: vertical; }
+#mimo-settings small { font-size: 12px; color: var(--muted); line-height: 1.6; }
+#tts-settings-content #mimo-preview { color: var(--accent); font-weight: 500; }
+@media (max-width: 380px) {
+    #mimo-custom select { flex-basis: 100%; }
+    #tts-settings-content #mimo-custom button { flex: 1; }
+}
+
+@media (pointer: coarse) {
+    #tts-settings-content :is(input[type="password"], textarea) { font-size: 16px; }
 }
 
 .tts-group summary::after {
@@ -205,7 +244,9 @@
     gap: 12px;
 }
 .disk-summary strong { display: block; font-size: 19px; font-variant-numeric: tabular-nums; color: var(--accent); }
-#disk-cache .tts-pair { grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); }
+#disk-cache .tts-pair,
+#tts-preload-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); }
+#tts-preload-fields { align-items: center; }
 .tts-group small { color: var(--muted); line-height: 1.6; font-size: 12px; }
 #disk-status { color: var(--accent); font-size: 13px; }
 #disk-status:empty { display: none; }

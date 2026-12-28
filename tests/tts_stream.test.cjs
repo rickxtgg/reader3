@@ -12,7 +12,7 @@ function createWorker(preload) {
   const messages = [];
   const scope = {
     self: { postMessage(message) { messages.push(message); } },
-    importScripts() {}, Blob, AbortController,
+    importScripts() {}, Blob, AbortController, URLSearchParams,
   };
   vm.createContext(scope);
   vm.runInContext(wav, scope);
@@ -24,6 +24,99 @@ function createWorker(preload) {
 const streamHeaders = { 'Content-Type': 'audio/wav; charset=binary', 'X-TTS-Streaming': '1' };
 const play = scope => scope.self.onmessage({ data: { type: 'fetch', text: '段落', index: 2 } });
 const preloadAudio = scope => scope.fetchBlobForText('段落', '', new AbortController());
+
+test('MiMo sends the paragraph and allowed synthesis settings as JSON and preserves 24 kHz audio', async () => {
+  const text = '第一段 & 第二段？';
+  const style = '照读 + 不漏字\n缓慢';
+  const voice = '茉莉';
+  const ttsParams = new URLSearchParams({
+    engine: 'mimo', mode: 'preset', text: 'ignored', voice, style, stream: 'true',
+    sample: 'irrelevant', api_url: 'ignored', api_key: 'ignored',
+  }).toString();
+  for (const preload of [false, true]) {
+    const { scope, messages } = createWorker(preload);
+    const audio = scope.pcmToWav(samples.buffer, 24000, 1, 16);
+    let request;
+    scope.fetch = async (url, options) => {
+      request = { url, ...options };
+      return preload ? new Response(audio) : new Response(audio, { headers: streamHeaders });
+    };
+    let blob;
+    if (preload) blob = await scope.fetchBlobForText(text, ttsParams, new AbortController());
+    else {
+      await scope.self.onmessage({ data: { type: 'fetch', index: 4, text, ttsParams } });
+      assert.equal(messages[0]?.sampleRate, 24000);
+      blob = messages.at(-1).blob;
+    }
+    assert.equal(request.url, '/api/tts/speak');
+    assert.equal(request.method, 'POST');
+    assert.equal(request.headers['Content-Type'], 'application/json');
+    assert.equal(request.signal.aborted, false);
+    assert.deepEqual(JSON.parse(request.body), { engine: 'mimo', text, mode: 'preset', voice, style, stream: !preload });
+    assert.deepEqual(await blob.arrayBuffer(), await audio.arrayBuffer());
+  }
+});
+
+test('a shared MiMo fetch worker sends live chunks only for the foreground paragraph', async () => {
+  const { scope, messages } = createWorker(false);
+  const audio = scope.pcmToWav(samples.buffer, 24000, 1, 16);
+  const requests = [], finish = [];
+  scope.fetch = (_, options) => new Promise(resolve => {
+    const body = JSON.parse(options.body);
+    requests.push([body.text, body.stream]);
+    finish.push(() => resolve(new Response(audio, body.stream ? { headers: streamHeaders } : {})));
+  });
+  const jobs = [0, 1, 2, 3].map(index => scope.self.onmessage({ data: {
+    type: 'fetch', index, text: String(index), preload: index > 0,
+    ttsParams: 'engine=mimo&mode=preset&stream=true',
+  } }));
+  assert.deepEqual(requests, [['0', true], ['1', false], ['2', false], ['3', false]]);
+  for (const index of [3, 1, 0, 2]) {
+    finish[index]();
+    await jobs[index];
+  }
+  assert.deepEqual(messages.map(m => [m.type, m.index]), [
+    ['blob', 3], ['blob', 1], ['f32Chunk', 0], ['blob', 0], ['blob', 2],
+  ]);
+});
+
+test('MiMo design and cloning use only the chosen mode and do not stream', async () => {
+  const { scope, messages } = createWorker(false);
+  const calls = [];
+  scope.fetch = async (url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Response.json({ detail: { error_code: 'MIMO_AUTH_ERROR', message: 'key rejected' } }, { status: 401 });
+  };
+  const sample = 'a'.repeat(64);
+  for (const mode of ['design', 'clone']) {
+    const ttsParams = 'engine=mimo&voice=Dean&sample=' + sample + '&style=warm&stream=true&mode=' + mode;
+    await scope.self.onmessage({ data: { type: 'fetch', index: 0, text: 'read', ttsParams } });
+  }
+  const base = { text: 'read', engine: 'mimo', style: 'warm', stream: false };
+  assert.deepEqual(calls, [
+    { url: '/api/tts/speak', body: { ...base, mode: 'design' } },
+    { url: '/api/tts/speak', body: { ...base, mode: 'clone', sample } },
+  ]);
+  assert.deepEqual(messages.map(m => m.error), Array(2).fill('MIMO_AUTH_ERROR:key rejected'));
+});
+
+test('local engines retain the existing GET protocol for playback and preload', async () => {
+  for (const engine of ['gptsovits', 'indextts']) {
+    const ttsParams = 'engine=' + engine + '&prompt_text=A%26B';
+    const text = '书 & 读';
+    for (const preload of [false, true]) {
+      const { scope } = createWorker(preload);
+      let url;
+      scope.fetch = async path => {
+        url = path;
+        return new Response(scope.pcmToWav(samples.buffer, 32000, 1, 16));
+      };
+      if (preload) await scope.fetchBlobForText(text, ttsParams, new AbortController());
+      else await scope.self.onmessage({ data: { type: 'fetch', index: 0, text, ttsParams } });
+      assert.equal(url, '/api/tts/speak?text=' + encodeURIComponent(text) + '&' + ttsParams);
+    }
+  }
+});
 
 async function fetchAudio(preload, withHeader, placeholder, withMetadata = false) {
   const { scope, messages } = createWorker(preload);
@@ -139,6 +232,20 @@ test('an expired pairing stops the preload queue after its first request', async
   assert.match(messages[0].error, /^LAN_PAIRING_EXPIRED:/);
 });
 
+test('MiMo stops after the first failed preload even with stale concurrency settings', async () => {
+  const { scope, messages } = createWorker(true);
+  let calls = 0;
+  scope.fetch = async () => {
+    calls++;
+    return Response.json({ detail: { error_code: 'MIMO_RATE_LIMIT', message: 'later' } }, { status: 429 });
+  };
+  const tasks = Array.from({ length: 4 }, (_, id) => ({ id, text: String(id) }));
+  await scope.self.onmessage({ data: { type: 'start', tasks, ttsParams: 'engine=mimo&concurrency=3' } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.deepEqual(messages.map(m => m.error), ['MIMO_RATE_LIMIT:later']);
+});
+
 test('stream truncation after a live chunk is reported distinctly to prevent replay', async () => {
   const { scope, messages } = createWorker(false);
   const audio = await scope.pcmToWav(samples.buffer, 44100, 1, 16).arrayBuffer();
@@ -149,7 +256,7 @@ test('stream truncation after a live chunk is reported distinctly to prevent rep
 });
 
 for (const error_code of ['GPTSOVITS_REFERENCE_ERROR', 'GPTSOVITS_CONFIG_ERROR', 'GPTSOVITS_MODEL_ERROR',
-  'GPTSOVITS_BAD_AUDIO', 'GPTSOVITS_CONNECT_ERROR', 'INDEXTTS_CONNECT_ERROR', 'EDGE_NOT_INSTALLED']) {
+  'GPTSOVITS_BAD_AUDIO', 'GPTSOVITS_CONNECT_ERROR', 'INDEXTTS_CONNECT_ERROR']) {
   test('preloading stops after a persistent ' + error_code, async () => {
     const { scope, messages } = createWorker(true);
     const calls = [];

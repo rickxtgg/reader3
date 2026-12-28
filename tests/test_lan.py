@@ -166,6 +166,27 @@ class LanTests(unittest.TestCase):
             self.assertEqual(self.phone.post("/api/progress", json={**params, "chapter_href": "old"}).status_code, 409)
             save.assert_called_once_with("sample_data", 0, 1, str(self.shelf), "one.xhtml", storage_key=real_key)
 
+    def test_mimo_paired_speech_uses_only_desktop_credentials(self):
+        data = {"engine": "mimo", "text": "测试", "voice": "茉莉", "style": "自然"}
+        self.assertEqual(self.phone.post("/api/tts/speak", json=data).status_code, 401)
+        key = self.pair().select_one(".resume-link")["data-progress-key"]
+        for path in ("key", "samples"):
+            self.assertEqual(self.phone.post("/api/tts/mimo/" + path, json={}).status_code, 404)
+        response = self.lan.Response(b"sample", media_type="audio/wav")
+        with patch.object(self.server.mimo_local, "api_key", return_value="private-cloud-key"), \
+                patch.object(self.server.mimo_tts, "synthesize", AsyncMock(return_value=response)) as speak:
+            for client, directory in [(self.desktop, str(self.shelf)), (self.phone, key)]:
+                html = client.get("/read/sample_data/0", params={"dir": directory}).text
+                self.assertNotIn("private-cloud-key", html)
+                self.assertEqual('id="mimo-key"' in html, client is self.desktop and not self.server.mimo_local._env_key())
+                self.assertIn('id="mimo-voice"', html)
+                self.assertNotIn('id="edge-voice"', html)
+            self.assertEqual(self.phone.post("/api/tts/speak", json=data).content, b"sample")
+            self.assertEqual(speak.await_args.kwargs["api_key"], "private-cloud-key")
+            self.assertEqual(speak.await_args.kwargs["voice"], "茉莉")
+            self.assertEqual(self.phone.post("/api/tts/speak", json={**data, "api_url": "other"}).status_code, 422)
+            self.assertEqual(speak.await_count, 1)
+
     def test_tts_uses_pc_audio_and_service_config(self):
         self.pair()
         speak = AsyncMock(return_value=self.lan.Response(b"sound", media_type="audio/wav"))

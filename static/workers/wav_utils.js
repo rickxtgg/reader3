@@ -1,6 +1,26 @@
 /**
- * WAV 音频处理工具函数（供 tts_fetch.worker.js 和 tts_preload.worker.js 共享）
+ * 朗读和预加载共用的合成请求与音频处理。
  */
+
+function fetchSpeech(text, ttsParams, signal, preload = false) {
+  const params = new URLSearchParams(ttsParams);
+  if (params.get('engine') !== 'mimo') {
+    return fetch('/api/tts/speak?text=' + encodeURIComponent(text) + '&' + ttsParams, { signal });
+  }
+  // MiMo 只接收所选模式的字段，正文和风格指令不放入 URL。
+  const mode = params.get('mode') || 'preset';
+  const body = {
+    engine: 'mimo', text, mode,
+    stream: !preload && mode === 'preset' && params.get('stream') === 'true',
+  };
+  if (params.has('style')) body.style = params.get('style');
+  if (mode === 'preset' && params.has('voice')) body.voice = params.get('voice');
+  if (mode === 'clone' && params.has('sample')) body.sample = params.get('sample');
+  return fetch('/api/tts/speak', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), signal,
+  });
+}
 
 async function audioResponseKind(resp) {
   const type = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
@@ -28,7 +48,7 @@ function audioLayout(bytes, kind, done) {
     const offset = pos + 8;
     if (tag === 0x64617461) { // data
       if (!sampleRate || !blockAlign) throw new Error('WAV 音频格式无效');
-      // GPT-SoVITS 在开始推理时给出的 WAVE 头尚无最终长度。
+      // 流式合成在发送 WAVE 头时尚未确定最终长度。
       const unknown = kind !== 'wav' && (length === 0 || length === 0xffffffff);
       return { offset, sampleRate, blockAlign, size: unknown ? Infinity : length };
     }

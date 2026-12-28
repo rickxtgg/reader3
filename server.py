@@ -42,6 +42,8 @@ from starlette.middleware.gzip import GZipMiddleware
 
 import annotation_backup
 import audio_cache_policy
+import mimo_local
+import mimo_tts
 import reading_positions
 import reading_tools
 from book_index_utils import add_book_to_index as shared_add_book_to_index
@@ -53,6 +55,7 @@ from book_index_utils import save_books_index as shared_save_books_index
 from reader3 import PARSER_REVISION, Book, OutputConflictError, _lookup_image, chapter_title_from_toc, process_epub, source_digest
 
 app = FastAPI()
+app.include_router(mimo_local.admin)
 APP_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=APP_DIR / "templates")
 
@@ -93,7 +96,7 @@ install_assets(app)
 6. 备份区与删除/恢复操作
 7. TTS 配置、参考音频与朗读进度
 8. TTS 引擎代理与 HTTP 客户端
-9. TTS 合成实现 (Edge / GPT-SoVITS / Index-TTS)
+9. TTS 合成实现 (MiMo / GPT-SoVITS / Index-TTS)
 """
 
 # === 配置管理 ===
@@ -103,13 +106,8 @@ READING_POSITIONS_FILE = Path("reading_positions.json")
 DEFAULT_CONFIG = {
     "book_directories": ["."],
     "tts": {
-        "default_engine": "edge",
-        "edge": {
-        "voice": "zh-CN-XiaoxiaoNeural",
-        "rate": "+0%",
-        "volume": "+0%",
-        "pitch": "+0Hz"
-        },
+        "default_engine": "mimo",
+        "mimo": {"voice": "mimo_default"},
         "gptsovits": {
         "api_url": "http://127.0.0.1:9880",
         "text_lang": "zh",
@@ -173,6 +171,13 @@ def _merge_config_defaults(config: dict, defaults: dict = DEFAULT_CONFIG) -> dic
             _merge_config_defaults(config[key], value)
         elif isinstance(value, (dict, list)) and not isinstance(config[key], type(value)):
             config[key] = copy.deepcopy(value)
+    if defaults is DEFAULT_CONFIG:
+        tts = config["tts"]
+        tts.pop("edge", None)
+        if tts.get("default_engine") == "edge":
+            tts["default_engine"] = "mimo"
+        # 新引擎只在公共配置中保留音色，密钥走独立的本机存储。
+        tts["mimo"] = {"voice": tts["mimo"]["voice"]}
     return config
 
 
@@ -1741,7 +1746,7 @@ async def read_chapter(
 ):
     """阅读器主界面"""
     tts_config = _current_config().get("tts", {})
-    tts_config = {**tts_config, "saved_refs": _saved_refs(tts_config)}
+    tts_config = {**tts_config, "saved_refs": _saved_refs(tts_config), "mimo": mimo_local.settings(tts_config)}
     resolved_dir = get_book_base_dir(book_id, book_dir, fallback=not bool(book_dir)) or ""
     book_id = _disk_book_id(book_id, resolved_dir)
     book = load_book_cached(book_id, resolved_dir, fallback=False)
@@ -2906,12 +2911,6 @@ def _merge_kwargs_to_config(base_config: dict, kwargs: dict, keys: list) -> dict
     return config
 
 
-async def _tts_edge_handler(text: str, tts_config: dict, **kwargs: Any):
-    edge_config = _merge_kwargs_to_config(
-        tts_config.get("edge", {}), kwargs,
-        ["voice", "rate", "volume", "pitch"]
-    )
-    return await tts_edge(text, edge_config)
 
 
 async def _tts_gptsovits_handler(text: str, tts_config: dict, **kwargs: Any):
@@ -2939,7 +2938,6 @@ async def _tts_indextts_handler(text: str, tts_config: dict, **kwargs: Any):
 
 
 TTS_HANDLERS: Dict[str, Any] = {
-    "edge": _tts_edge_handler,
     "gptsovits": _tts_gptsovits_handler,
     "indextts": _tts_indextts_handler,
 }
@@ -2949,14 +2947,39 @@ def _raise_tts_http_error(status_code: int, error_code: str, message: str) -> No
     raise HTTPException(status_code=status_code, detail={"error_code": error_code, "message": message})
 
 
+@app.post("/api/tts/speak")
+async def speak_mimo(data: mimo_local.Speech, request: Request):
+    # 不接受客户端传入的上游地址、密钥或文件路径。本机与局域网共用这个入口。
+    sample = await asyncio.to_thread(mimo_local.sample_url, data.sample) if data.mode == "clone" else None
+    if await request.is_disconnected():
+        return Response(status_code=499)
+
+    async def wait_disconnect():
+        # FastAPI 已读完请求体。直接监听断开，避免轮询间隙又提交长段的后续分句。
+        while (await request.receive())["type"] != "http.disconnect":
+            continue
+
+    job = asyncio.create_task(mimo_tts.synthesize(
+        HTTP_CLIENT, api_key=mimo_local.api_key(), text=data.text, mode=data.mode,
+        voice=data.voice, style=data.style, sample=sample, stream=data.stream,
+    ))
+    disconnected = asyncio.create_task(wait_disconnect())
+    try:
+        done, _ = await asyncio.wait({job, disconnected}, return_when=asyncio.FIRST_COMPLETED)
+        if job in done:
+            return job.result()
+        return Response(status_code=499)
+    finally:
+        # 首包返回前收回监听任务，之后由 StreamingResponse 独占接收通道。
+        disconnected.cancel()
+        job.cancel()
+        await asyncio.gather(disconnected, job, return_exceptions=True)
+
+
 @app.get("/api/tts/speak")
 async def tts_speak(
     text: str = Query(..., description="要朗读的文本"),
-    engine: str = Query("edge", description="TTS 引擎: edge/gptsovits/indextts"),
-    voice: Optional[str] = Query(None, description="Edge TTS 语音"),
-    rate: Optional[str] = Query(None, description="Edge TTS 语速"),
-    volume: Optional[str] = Query(None, description="Edge TTS 音量"),
-    pitch: Optional[str] = Query(None, description="Edge TTS 音调"),
+    engine: str = Query(..., description="本地 TTS 引擎: gptsovits/indextts。MiMo 使用 POST"),
     api_url: Optional[str] = Query(None, description="GPT-SoVITS/Index-TTS API 地址"),
     method: Optional[str] = Query(None, description="请求方式: GET/POST"),
     ref_audio_path: Optional[str] = Query(None, description="参考音频路径"),
@@ -3050,64 +3073,9 @@ async def tts_speak(
         length_penalty=length_penalty,
         num_beams=num_beams,
         max_mel_tokens=max_mel_tokens,
-        voice=voice,
-        rate=rate,
-        volume=volume,
-        pitch=pitch,
     )
 
 
-async def tts_edge(text: str, config: dict):
-    """Microsoft Edge TTS
-    
-    参数说明:
-    - voice: 语音名称，如 zh-CN-XiaoxiaoNeural
-    - rate: 语速，如 +50% 或 -30%
-    - volume: 音量，如 +50% 或 -30%
-    - pitch: 音调，如 +50Hz 或 -30Hz
-    """
-    try:
-        import edge_tts
-    except ImportError:
-        _raise_tts_http_error(500, "EDGE_NOT_INSTALLED", "请安装 edge-tts: pip install edge-tts")
-    
-    voice = config.get("voice", "zh-CN-XiaoxiaoNeural")
-    rate = config.get("rate", "+0%")
-    volume = config.get("volume", "+0%")
-    pitch = config.get("pitch", "+0Hz")
-    
-    communicate = edge_tts.Communicate(
-        text,
-        voice,
-        rate=rate,
-        volume=volume,
-        pitch=pitch
-    )
-    
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp:
-            tmp_path = tmp.name
-        await communicate.save(tmp_path)
-    except Exception as e:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except Exception:
-                pass
-        _raise_tts_http_error(500, "EDGE_SYNTH_ERROR", f"Edge TTS 合成失败: {e}")
-    
-    def iterfile():
-        try:
-            with open(tmp_path, "rb") as f:
-                yield from f
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except Exception:
-                pass
-    
-    return StreamingResponse(iterfile(), media_type="audio/mpeg")
 
 
 def _gpt_upstream_error(response: httpx.Response) -> None:
@@ -3415,17 +3383,7 @@ async def tts_indextts(text: str, config: dict):
 
 @app.get("/api/tts/voices")
 async def get_tts_voices():
-    """获取可用的 Edge TTS 语音列表"""
-    try:
-        import edge_tts
-        voices = await edge_tts.list_voices()
-        # 只返回中文语音
-        zh_voices = [v for v in voices if v["Locale"].startswith("zh-")]
-        return {"voices": zh_voices}
-    except ImportError:
-        return {"voices": [], "error": "edge-tts 未安装"}
-    except Exception as e:
-        return {"voices": [], "error": str(e)}
+    return {"voices": mimo_tts.VOICES}
 
 
 if __name__ == "__main__":

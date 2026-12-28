@@ -14,6 +14,7 @@ import uvicorn
 from fastapi import FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
+from starlette.datastructures import MutableHeaders
 
 import server
 import reading_positions
@@ -137,8 +138,7 @@ def create_app(interface):
     url = f"http://{host}/"
     server.install_assets(app)
 
-    @app.middleware("http")
-    async def guard(request: Request, call_next):
+    def check_access(request: Request):
         peer = ipaddress.ip_address(request.client.host)
         local = request.scope["server"][0] == LOCAL
         address = f"{LOCAL}:{PORT}" if local else host
@@ -161,19 +161,40 @@ def create_app(interface):
                 if request.method == "GET" and path.startswith("/read/"):
                     return RedirectResponse("/", status_code=303)
                 return Response(status_code=401)
-        response = await call_next(request)
-        if not path.startswith("/static/") or "Cache-Control" not in response.headers:
-            response.headers["Cache-Control"] = "no-store"
-        response.headers["Referrer-Policy"] = "same-origin"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers.setdefault("Content-Security-Policy", (
+
+    def set_headers(headers, path):
+        if not path.startswith("/static/") or "Cache-Control" not in headers:
+            headers["Cache-Control"] = "no-store"
+        headers["Referrer-Policy"] = "same-origin"
+        headers["X-Content-Type-Options"] = "nosniff"
+        headers["X-Frame-Options"] = "DENY"
+        headers.setdefault("Content-Security-Policy", (
             "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; "
             "form-action 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
             "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https:; font-src 'self' https:"
             if not path.endswith(".svg") else "default-src 'none'; style-src 'unsafe-inline'; sandbox"
         ))
-        return response
+
+    def guard(app):
+        # 只修改响应头，直接传递正文。重新包装流式响应会在上游断流时补发正常结束帧，
+        # 使配对设备误将半段音频当作完整 WAV 缓存。
+        async def guarded(scope, receive, send):
+            if scope["type"] != "http":
+                return await app(scope, receive, send)
+            request = Request(scope)
+            rejection = check_access(request)
+            if rejection is not None:
+                return await rejection(scope, receive, send)
+
+            async def forward(message):
+                if message["type"] == "http.response.start":
+                    set_headers(MutableHeaders(scope=message), request.url.path)
+                await send(message)
+
+            await app(scope, receive, forward)
+        return guarded
+
+    app.add_middleware(guard)
 
     def pair_page(request, error=None):
         context = {"admin": request.state.admin, "url": url, "error": error}
@@ -260,9 +281,8 @@ def create_app(interface):
     async def chapter(request: Request, book_id: str, chapter_index: int, directory: str = Query(alias="dir")):
         item, book = catalog.load(book_id, directory)
         config = server._current_config()["tts"]
-        settings = {"lan": True, "default_engine": config.get("default_engine", "edge"),
-                    "preload_count": 2, "edge": {k: v for k, v in config.get("edge", {}).items()
-                                                   if k in {"voice", "rate", "volume", "pitch"}}}
+        settings = {"lan": True, "default_engine": config.get("default_engine", "mimo"),
+                    "preload_count": 2, "mimo": server.mimo_local.settings(config)}
         return server.render_chapter(request, book, book_id, chapter_index, directory, directory, settings,
                                      lan=True, storage_key=item["progress_key"])
 
@@ -302,17 +322,15 @@ def create_app(interface):
                                     book.spine[index].href, storage_key=item["progress_key"])
         return {"success": True}
 
+    app.post("/api/tts/speak")(server.speak_mimo)
+
     @app.get("/api/tts/speak")
-    async def speak(text: str = Query(min_length=1, max_length=12000), engine: str = "edge",
-                    voice: str | None = Query(None, max_length=100), rate: str | None = None,
-                    volume: str | None = None, pitch: str | None = None,
+    async def speak(text: str = Query(min_length=1, max_length=12000), engine: str = Query(...),
                     speed_factor: float | None = Query(None, ge=0.5, le=2)):
         if engine not in server.TTS_HANDLERS:
             raise HTTPException(400, "未知朗读引擎")
         params = {}
-        if engine == "edge":
-            params.update(voice=voice, rate=rate, volume=volume, pitch=pitch)
-        elif engine == "gptsovits":
+        if engine == "gptsovits":
             params.update(media_type="wav", speed_factor=speed_factor)
         try:
             return await server.TTS_HANDLERS[engine](text, server._current_config()["tts"], **params)

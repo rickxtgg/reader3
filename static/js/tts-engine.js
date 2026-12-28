@@ -14,6 +14,8 @@
   }
 
   async function audioCacheKey(text, params = currentParams()) {
+    // MiMo 两种传输方式在收齐后都是可重播的 WAV。沿用非流式缓存的键。
+    if (params.startsWith('engine=mimo&')) params = params.replace(/&stream=true(?=&|$)/, '&stream=false');
     const data = JSON.stringify([window.BOOK_ID || '', window.BOOK_DIR || '', text, params]);
     const bytes = new TextEncoder().encode(data);
     if (!window.crypto?.subtle) {
@@ -210,7 +212,7 @@
 
   function ensureFetchWorker() {
     if (fetchWorker) return fetchWorker;
-    const worker = new Worker('/static/workers/tts_fetch.worker.js');
+    const worker = new Worker('/static/workers/tts_fetch.worker.js?v=mimo1');
     fetchWorker = worker;
     worker.onmessage = (e) => {
       if (worker !== fetchWorker) return;
@@ -254,7 +256,7 @@
 
   function ensurePreloadWorker() {
     if (preloadWorker) return preloadWorker;
-    const worker = new Worker('/static/workers/tts_preload.worker.js');
+    const worker = new Worker('/static/workers/tts_preload.worker.js?v=mimo1');
     preloadWorker = worker;
     worker.onmessage = async (e) => {
       if (worker !== preloadWorker) return;
@@ -335,7 +337,7 @@
       const revision = preloadRevision;
       const book = window.BOOK_ID || '';
       const directory = window.BOOK_DIR || '';
-      const engine = new URLSearchParams(params).get('engine') || 'edge';
+      const engine = new URLSearchParams(params).get('engine') || 'mimo';
       const key = await audioCacheKey(text, params);
       // 计算键期间可能已按书清理或切换到新队列。两种内存索引一起更新，避免留下孤立音频。
       if (revision !== preloadRevision || (task && task.batch !== preloadBatch) || !canStore(blob)) return;

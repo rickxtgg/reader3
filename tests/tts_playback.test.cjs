@@ -21,7 +21,7 @@ function reader() {
     document: {
       getElementById(id) {
         if (!elements.has(id)) elements.set(id, {
-          style: {}, value: 'edge', setAttribute() {},
+          style: {}, value: 'indextts', setAttribute() {},
           classList: { add() {}, contains() { return true; } },
         });
         return elements.get(id);
@@ -130,6 +130,336 @@ async function advance(page, turns = 16) {
   }
   await new Promise(resolve => setImmediate(resolve));
 }
+
+test('MiMo retries short transient failures once and stops on credentials, limits and interrupted audio', async () => {
+  for (const [code, attempts, size] of [
+    ['MIMO_CONNECT_ERROR', 2, 10], ['MIMO_SERVICE_ERROR', 1, 501],
+    ['MIMO_AUTH_ERROR', 1, 10], ['MIMO_RATE_LIMIT', 1, 10], ['TTS_STREAM_INTERRUPTED', 1, 10],
+  ]) {
+    const page = reader();
+    page.document.getElementById('tts-engine').value = 'mimo';
+    page.ttsParagraphs[1].text = 'a'.repeat(size);
+    const calls = [];
+    page.fetchAudioForIndex = async i => { calls.push(i); throw new Error(code + ':test'); };
+    page.handleTTSError = () => {};
+    await page.ttsPlay(true, 1);
+    await advance(page);
+    assert.deepEqual(calls, Array(attempts).fill(1));
+    assert.equal(page.evaluate('playbackFailure.index'), 1);
+    assert.equal(page.evaluate('playbackFailure.expired'), false);
+  }
+});
+
+test('an explicit MiMo lookahead cap follows audible progress, even when decoding gets far ahead', async () => {
+  const page = reader(), calls = [];
+  page.evaluate('TTS_PRELOAD_COUNT = 1; MIMO_CONCURRENCY = 4');
+  page.document.getElementById('tts-engine').value = 'mimo';
+  page.fetchAudioForIndex = async i => { calls.push(i); return new Blob(['audio']); };
+  page.playBufferedAudio = async () => {};
+  page.preloadNextChapter = () => assert.fail('MiMo must not send the next chapter');
+  await page.ttsPlay(true, 0);
+  await advance(page, 5);
+  assert.deepEqual(calls, [0, 1]);
+  page.evaluate('ttsCurrentIndex = 1');
+  await advance(page, 5);
+  assert.deepEqual(calls, [0, 1, 2]);
+});
+
+function mimoPlayer() {
+  const page = reader(), starts = [], saved = [];
+  page.document.getElementById('tts-engine').value = 'mimo';
+  page.document.getElementById('mimo-mode').value = 'preset';
+  page.document.getElementById('mimo-stream').checked = true;
+  page.document.getElementById('mimo-speed').value = '2';
+  page.saveProgressToServer = (_, i) => saved.push(i);
+  page.ctx = {
+    state: 'running', currentTime: 0,
+    suspend() { this.state = 'suspended'; },
+    resume() { this.state = 'running'; },
+    close() { this.state = 'closed'; },
+    createBuffer(_, length, rate) {
+      return { duration: length / rate, getChannelData: () => new Float32Array(length) };
+    },
+    createBufferSource() {
+      return {
+        playbackRate: { value: 1 }, connect() {},
+        start(at) { starts.push([at, this.buffer.duration, this.playbackRate.value]); },
+      };
+    },
+  };
+  page.evaluate('globalAudioContext = ctx; ttsAutoAdvance = false');
+  return { page, starts, saved };
+}
+
+test('MiMo defaults to one request at a time and can prepare the rest of this chapter', async () => {
+  const { page } = mimoPlayer();
+  const calls = [], pending = [];
+  page.fetchAudioForIndex = index => new Promise(resolve => {
+    calls.push(index);
+    pending.push(() => resolve(new Blob(['clip'])));
+  });
+  page.playBufferedAudio = async () => {};
+  page.preloadNextChapter = () => assert.fail('MiMo must stay in the current chapter');
+  await page.ttsPlay(true, 0);
+  for (let i = 0; i < 3; ++i) {
+    await advance(page, 2);
+    assert.equal(pending.length, 1);
+    pending.shift()();
+  }
+  await advance(page, 2);
+  assert.deepEqual(calls, [0, 1, 2]);
+});
+
+test('four MiMo slots refill out of order, cache early, and never interleave streaming playback', async () => {
+  const { page, starts, saved } = mimoPlayer();
+  page.evaluate('MIMO_CONCURRENCY = 4');
+  page.ttsParagraphs.push({ text: 'four' }, { text: 'five' }, { text: 'six' });
+  page.getTTSParams = () => 'engine=mimo&mode=preset&stream=true';
+  page.TTS.audioCacheKey = async text => text;
+  page.getCachedAudio = page.TTS.getPreloadBlobByText = async () => null;
+  const requests = [], cached = [], pending = new Map();
+  page.ctx.decodeAudioData = async bytes => ({ duration: new Uint8Array(bytes)[0] / 100 });
+  page.cacheAudio = async index => { cached.push(index); };
+  page.TTS.fetchAudioViaWorker = (index, { preload }) => new Promise(resolve => {
+    requests.push([index, preload]);
+    pending.set(index, () => {
+      pending.delete(index);
+      if (!preload) page.enqueueFloatChunk(new Float32Array(10), 1000, index);
+      resolve(Object.assign(new Blob([Uint8Array.of(index + 1)]), { _streamPlayed: !preload }));
+    });
+  });
+  await page.ttsPlay(true, 0);
+  await advance(page, 2);
+  assert.deepEqual(requests, [[0, false], [1, true], [2, true], [3, true]]);
+  pending.get(3)();
+  await advance(page, 2);
+  assert.deepEqual([...pending.keys()], [0, 1, 2, 4]);
+  await page.ttsPause();
+  pending.get(2)();
+  await advance(page, 2);
+  assert.deepEqual([...pending.keys()], [0, 1, 4]);
+  await page.ttsPlay();
+  await advance(page, 2);
+  assert.deepEqual([...pending.keys()], [0, 1, 4, 5]);
+  for (const i of [5, 4, 1]) pending.get(i)();
+  await advance(page, 3);
+  assert.deepEqual(cached, [3, 2, 5, 4, 1]);
+  assert.deepEqual(starts, []);
+  pending.get(0)();
+  await advance(page, 8);
+  assert.deepEqual(starts.map(([, duration]) => duration), [0.01, 0.02, 0.03, 0.04, 0.05, 0.06]);
+  assert.deepEqual(saved, [0]);
+  assert.deepEqual(cached, [3, 2, 5, 4, 1, 0]);
+  await page.ttsStop();
+});
+
+test('a later MiMo failure waits for the earlier retry and stops dispatch before the following paragraph', async () => {
+  const { page } = mimoPlayer();
+  page.evaluate('MIMO_CONCURRENCY = 3');
+  page.ttsParagraphs.push({ text: 'four' });
+  const calls = [], played = [];
+  page.fetchAudioForIndex = async index => {
+    calls.push(index);
+    if (index === 0 && calls.length === 1) throw new Error('MIMO_CONNECT_ERROR:retry');
+    if (index === 2) throw new Error('MIMO_AUTH_ERROR:denied');
+    return new Blob(['audio']);
+  };
+  page.playBufferedAudio = async (_, index) => played.push(index);
+  page.handleTTSError = () => {};
+  await page.ttsPlay(true, 0);
+  await advance(page);
+  assert.deepEqual(calls, [0, 1, 2, 0]);
+  assert.deepEqual(played, [0, 1]);
+  assert.equal(page.evaluate('playbackFailure.index'), 2);
+});
+
+test('stopping four concurrent MiMo requests drains all slots before the next play', async () => {
+  const { page } = mimoPlayer();
+  page.evaluate('MIMO_CONCURRENCY = 4');
+  page.ttsParagraphs.push({ text: 'four' }, { text: 'five' });
+  const pending = new Map();
+  page.fetchAudioForIndex = index => new Promise((_, reject) => pending.set(index, reject));
+  page.TTS.abortFetchWorker = () => {
+    for (const reject of pending.values()) reject(new Error('ABORTED'));
+    pending.clear();
+  };
+  await page.ttsPlay(true, 0);
+  await advance(page, 1);
+  assert.deepEqual([...pending.keys()], [0, 1, 2, 3]);
+  await page.ttsPlay(true, 3);
+  await advance(page, 1);
+  assert.deepEqual([...pending.keys()], [3, 4]);
+  await page.ttsStop();
+  assert.equal(page.evaluate('activeFetches.size'), 0);
+  assert.equal(page.evaluate('playbackFailure'), null);
+});
+
+test('adjacent duplicate MiMo paragraphs play twice without requesting twice while cache writes lag', async () => {
+  for (const stream of [false, true]) {
+    const { page, starts } = mimoPlayer();
+    page.evaluate('TTS_PRELOAD_COUNT = 1; MIMO_CONCURRENCY = 4');
+    page.ttsParagraphs[1].text = page.ttsParagraphs[0].text;
+    page.document.getElementById('mimo-stream').checked = stream;
+    page.getTTSParams = () => 'engine=mimo&mode=preset&stream=' + stream;
+    page.TTS.audioCacheKey = async text => text;
+    page.getCachedAudio = page.TTS.getPreloadBlobByText = async () => null;
+    page.ctx.decodeAudioData = async () => ({ duration: 0.01 });
+    const requests = [];
+    let finish;
+    page.cacheAudio = () => new Promise(resolve => { finish = resolve; });
+    page.TTS.fetchAudioViaWorker = async index => {
+      requests.push(index);
+      if (stream) page.enqueueFloatChunk(new Float32Array(10), 1000, index);
+      return Object.assign(new Blob(['complete']), { _streamPlayed: stream });
+    };
+    await page.ttsPlay(true, 0);
+    await advance(page, 3);
+    assert.deepEqual(requests, [0]);
+    finish();
+    await advance(page, 3);
+    assert.deepEqual(starts, [[0, 0.01, 2], [0.005, 0.01, 2]]);
+    await page.ttsStop();
+  }
+});
+
+test('concurrent identical paragraphs share a single cache repair, including a streamed replacement', async () => {
+  for (const stream of [true, false]) {
+    const { page, starts } = mimoPlayer();
+    page.evaluate('MIMO_CONCURRENCY = 4');
+    page.ttsParagraphs.length = 2;
+    page.ttsParagraphs[1].text = page.ttsParagraphs[0].text;
+    page.getTTSParams = () => 'engine=mimo&mode=preset&stream=' + stream;
+    page.TTS.audioCacheKey = async text => text;
+    page.getCachedAudio = async () => new Blob([Uint8Array.of(0)]);
+    page.TTS.discardPreloadByText = async () => {};
+    page.ctx.decodeAudioData = async bytes => {
+      if (new Uint8Array(bytes)[0] === 0) throw new Error('corrupt');
+      return { duration: 0.01 };
+    };
+    const requests = [], cache = [];
+    page.cacheAudio = async index => cache.push(index);
+    page.TTS.fetchAudioViaWorker = async index => {
+      requests.push(index);
+      if (stream) page.enqueueFloatChunk(new Float32Array(10), 1000, index);
+      return Object.assign(new Blob([Uint8Array.of(1)]), { _streamPlayed: stream });
+    };
+    await page.ttsPlay(true, 0);
+    await advance(page, 5);
+    assert.deepEqual(requests, [0]);
+    assert.deepEqual(cache, [0]);
+    assert.deepEqual(starts, [[0, 0.01, 2], [0.005, 0.01, 2]]);
+    await page.ttsStop();
+  }
+});
+
+test('MiMo buffers ahead while a cached clip decodes, without letting the next clip play first', async () => {
+  const { page, starts } = mimoPlayer();
+  page.evaluate('TTS_PRELOAD_COUNT = 1');
+  const calls = [];
+  let decoded;
+  page.ctx.decodeAudioData = () => decoded ? { duration: 0.004 } : new Promise(resolve => { decoded = resolve; });
+  page.fetchAudioForIndex = async (index, preload) => {
+    calls.push(index);
+    if (index === 0) return new Blob(['cached']);
+    if (preload) return new Blob(['buffered']);
+    page.enqueueFloatChunk(new Float32Array(4), 1000, index);
+    return { _streamPlayed: true };
+  };
+  await page.ttsPlay(true, 0);
+  await advance(page, 0);
+  assert.equal(typeof decoded, 'function');
+  await advance(page, 3);
+  assert.deepEqual(calls, [0, 1]);
+  assert.deepEqual(starts, []);
+  decoded({ duration: 0.008 });
+  await advance(page, 0);
+  assert.deepEqual(calls, [0, 1]);
+  await advance(page, 3);
+  assert.deepEqual(starts, [[0, 0.008, 2], [0.004, 0.004, 2]]);
+  assert.deepEqual(calls, [0, 1]);
+  page.ctx.currentTime = 0.006;
+  await advance(page, 4);
+  assert.deepEqual(calls, [0, 1, 2]);
+  await page.ttsStop();
+});
+
+test('MiMo holds late chunks on pause and records short final audio before the next monitor tick', async () => {
+  const { page, starts, saved } = mimoPlayer();
+  page.startFetchWorker = page.startPlaybackWorker = () => null;
+  await page.ttsPlay(true, 0);
+  page.enqueueFloatChunk(new Float32Array(10), 1000, 0);
+  await page.ttsPause();
+  page.enqueueFloatChunk(new Float32Array(10), 1000, 1);
+  await advance(page, 3);
+  assert.equal(starts.length, 1);
+  await page.ttsPlay();
+  await advance(page, 3);
+  assert.deepEqual(starts, [[0, 0.01, 2], [0.005, 0.01, 2]]);
+  assert.deepEqual(saved, [0]);
+  page.ctx.currentTime = 0.01;
+  await page.waitForGlobalPlaybackToFinish();
+  assert.deepEqual(saved, [0, 1]);
+  await page.ttsStop();
+});
+
+test('a MiMo cache miss during pause cannot send synthesis after a stop and restart', async () => {
+  const { page } = mimoPlayer();
+  const calls = [];
+  let miss;
+  page.getTTSParams = () => 'engine=mimo&stream=true';
+  page.TTS.audioCacheKey = async () => 'key';
+  page.getCachedAudio = async () => null;
+  page.TTS.getPreloadBlobByText = () => new Promise(resolve => { miss = resolve; });
+  page.TTS.fetchAudioViaWorker = async index => { calls.push(index); throw new Error('MIMO_AUTH_ERROR:test'); };
+  page.handleTTSError = () => {};
+  await page.ttsPlay(true, 0);
+  await advance(page, 1);
+  await page.ttsPause();
+  miss(null);
+  await advance(page, 3);
+  assert.deepEqual(calls, []);
+  page.TTS.getPreloadBlobByText = async () => null;
+  await page.ttsPlay(true, 1);
+  await advance(page, 3);
+  assert.deepEqual(calls, [1]);
+});
+
+test('MiMo zero preload stays off when the fetch queue is refreshed during playback', async () => {
+  const { page } = mimoPlayer();
+  const calls = [];
+  page.evaluate('TTS_PRELOAD_COUNT = 0');
+  page.fetchAudioForIndex = async index => {
+    calls.push(index);
+    page.enqueueFloatChunk(new Float32Array(10), 1000, index);
+    return { _streamPlayed: true };
+  };
+  await page.ttsPlay(true, 0);
+  await advance(page, 2);
+  page.enqueueMoreFetches();
+  await advance(page, 3);
+  assert.deepEqual(calls, [0]);
+  page.ctx.currentTime = 0.005;
+  await advance(page, 3);
+  assert.deepEqual(calls, [0, 1]);
+  await page.ttsStop();
+});
+
+test('switching voice clears stale audio and resumes at the actual paragraph', async () => {
+  const page = reader();
+  page.evaluate(section('function onTTSEngineChange()', 'function syncReaderChrome()'));
+  page.saveTTSSettings = () => {};
+  page.startFetchWorker = page.startPlaybackWorker = () => null;
+  await page.ttsPlay(true, 1);
+  page.evaluate('ttsReadyQueue[2] = {}');
+  page.document.getElementById('tts-engine').value = 'mimo';
+  page.onTTSEngineChange();
+  await advance(page, 2);
+  assert.equal(page.evaluate('ttsIsPlaying'), false);
+  assert.equal(page.evaluate('ttsReadyQueue[2]'), undefined);
+  await page.ttsPlay();
+  assert.equal(page.evaluate('ttsCurrentIndex'), 1);
+  await page.ttsStop();
+});
 
 test('persistent network failures cannot silently finish a chapter, and retry targets the failed paragraph', async () => {
   const page = reader();
@@ -316,7 +646,7 @@ test('a bad cached blob is replaced once with the same voice and only after succ
   const log = [];
   const bad = new Blob(['bad']), fresh = new Blob(['good']);
   page.evaluate('ttsIsPlaying = true');
-  page.getTTSParams = () => 'engine=edge&voice=first';
+  page.getTTSParams = () => 'engine=mimo&voice=first';
   page.TTS.audioCacheKey = async () => 'entry';
   page.getCachedAudio = async () => bad;
   page.TTS.discardPreloadByText = async (text, params) => log.push(['discard', text, params]);
@@ -330,11 +660,11 @@ test('a bad cached blob is replaced once with the same voice and only after succ
   };
   page.cacheAudio = async (idx, blob, key) => log.push(['cache', idx, await blob.text(), key]);
   const cached = await page.fetchAudioForIndex(1);
-  page.getTTSParams = () => 'engine=edge&voice=second';
+  page.getTTSParams = () => 'engine=mimo&voice=second';
   await page.playBufferedAudio(cached, 1);
   assert.deepEqual(log, [
-    ['decode', 'bad'], ['discard', 'two', 'engine=edge&voice=first'],
-    ['new', 1, 'engine=edge&voice=first'], ['decode', 'good'], ['cache', 1, 'good', 'entry'],
+    ['decode', 'bad'], ['discard', 'two', 'engine=mimo&voice=first'],
+    ['new', 1, 'engine=mimo&voice=first'], ['decode', 'good'], ['cache', 1, 'good', 'entry'],
   ]);
 });
 
@@ -409,7 +739,7 @@ test('paired playback checks local preloads and synthesizes without using the de
   page.Reader = { serverTtsConfig: { lan: true } };
   page.evaluate('ttsIsPlaying = true');
   const audio = new Blob(['test']);
-  page.getTTSParams = () => 'engine=edge';
+  page.getTTSParams = () => 'engine=mimo';
   page.TTS.getPreloadBlobByText = async text => text === 'one' && audio;
   page.TTS.fetchAudioViaWorker = async index => {
     assert.equal(index, 1);
@@ -525,6 +855,34 @@ test('stop wins over an outstanding progress lookup and delayed navigation', asy
   await page.ttsStop();
   page.runTimers();
   assert.equal(page.location.href, undefined);
+});
+
+test('a MiMo preview supersedes pending playback before both can use the same worker', async () => {
+  const { page } = mimoPlayer();
+  page.evaluate(section('let mimoPreview = null;', 'function saveTTSSettings()'));
+  const requests = [];
+  let finishLookup, cancelPreview;
+  page.fetch = () => new Promise(resolve => { finishLookup = resolve; });
+  page.Settings = { mimoValidation: () => '' };
+  page.getTTSParams = () => 'engine=mimo&mode=preset';
+  page.AudioContext = class { async resume() {} async close() {} };
+  page.TTS.fetchAudioViaWorker = index => new Promise((_, reject) => {
+    requests.push(index);
+    cancelPreview = () => reject(new Error('ABORTED'));
+  });
+  page.TTS.abortFetchWorker = () => cancelPreview();
+  page.startFetchWorker = () => requests.push(page.evaluate('ttsCurrentIndex'));
+  const playing = page.ttsPlay();
+  const preview = page.previewMimo({ textContent: '试听音色' });
+  await advance(page, 0);
+  finishLookup({ ok: true, json: async () => ({ chapter_index: 0, paragraph_index: 1 }) });
+  await playing;
+  page.closeMimoPreview();
+  await preview;
+  assert.equal(page.evaluate('ttsIsPlaying'), false);
+  assert.deepEqual(requests, [-1]);
+  await page.ttsPlay(true, 2);
+  assert.deepEqual(requests, [-1, 2]);
 });
 
 test('stop also cancels navigation requested by the resume button', async () => {
@@ -653,6 +1011,12 @@ function withListening(until = 0) {
   let now = 1700000000000;
   const events = {}, tiles = [];
   const element = id => page.document.getElementById(id);
+  element('mimo-speed').value = '1';
+  element('mimo-speed').options = ['0.75', '1', '1.25', '1.5', '1.75', '2'].map(value => ({
+    value, cloneNode() { return { value }; },
+  }));
+  element('speech-speed').options = [];
+  element('speech-speed').add = item => element('speech-speed').options.push(item);
   for (const id of ['sleep-btn', 'sleep-menu', 'sleep-custom', 'tts-follow']) {
     const target = element(id);
     target.classList.toggle = () => {};
@@ -681,6 +1045,41 @@ function withListening(until = 0) {
   page.evaluate(readFileSync(path.join(__dirname, '../static/js/listening.js'), 'utf8'));
   return { page, element, events, status, tiles, advance(ms) { now += ms; } };
 }
+
+test('MiMo quick speed follows saved settings and changes playback without restarting or cancelling a timer', async () => {
+  const { page, element, tiles } = withListening();
+  const quick = element('speech-speed');
+  const speed = element('mimo-speed');
+  const saved = [];
+  page.saveTTSSettings = () => saved.push(speed.value);
+  assert.equal(quick.hidden, true);
+  assert.deepEqual(quick.options.map(o => o.value), speed.options.map(o => o.value));
+  element('tts-engine').value = 'mimo';
+  speed.value = '1.25';
+  page.Listening.syncSpeed();
+  assert.equal(quick.hidden, false);
+  assert.equal(quick.value, '1.25');
+
+  await page.ttsPlay(true, 1);
+  tiles[0].onclick();
+  const deadline = page.Listening.deadline();
+  const signal = page.evaluate('playbackController.signal');
+  quick.value = '2';
+  quick.onchange();
+  assert.equal(page.mimoSpeed(), 2);
+  assert.deepEqual(saved, ['2']);
+  assert.equal(page.Reader.tts.isPlaying(), true);
+  assert.equal(page.Reader.tts.currentIndex(), 1);
+  assert.equal(signal.aborted, false);
+  assert.equal(page.Listening.deadline(), deadline);
+
+  element('tts-engine').value = 'gptsovits';
+  page.Listening.syncSpeed();
+  assert.equal(quick.hidden, true);
+  assert.equal(page.mimoSpeed(), 1);
+  quick.onchange();
+  assert.deepEqual(saved, ['2']);
+});
 
 test('disabling follow keeps highlights and allows explicit navigation without automatic scrolling', () => {
   const { page, element } = withListening();
